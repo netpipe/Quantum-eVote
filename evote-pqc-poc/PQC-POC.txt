@@ -1,0 +1,109 @@
+EVOTE post-quantum proof of concept (pqc m1)
+=============================================
+
+RESULT IN ONE LINE
+  Post-quantum signatures run fine in plain PHP and in the browser, on any 64-bit PHP host, with no
+  extensions. They are slower and much bigger than Ed25519, and that drives four design decisions
+  (below) before a full migration.
+
+
+WHAT WAS BUILT (test copy only, nothing touches the live ledger)
+  php/mldsa.php          ML-DSA-44 (FIPS 204) in plain PHP: SHAKE, key generation, signing, verification
+  php/evote_v2.php       EVOTE v2 hybrid lines: hashed address + Ed25519 AND ML-DSA signatures
+  web/pqc-test.html      browser test page (plus evote-pq.min.js, 55 KB / 22 KB gzipped, noble
+                         libraries) and pqc-api.php (PHP side of the cross-checks)
+  web/pqc-check.php      host check for timepay.ca (see the end of this file)
+  php/selftest.php, php/xtest.php, php/v2test.php + ref/*.json   the tests and test vectors
+
+  v2 line:  TYPE|2|address|ts|nonce|fields...|key|Ed25519 signature|ML-DSA signature
+  - address = "E2" + sha256 of both public keys (66 characters, shorter than today's addresses).
+  - key = both public keys (32 + 1312 bytes). The line is valid only if the key hashes to the address and
+    BOTH signatures are valid, so it stays safe as long as either algorithm holds.
+  - Until an address spends, only its hash is public: a quantum attacker has no public key to work on.
+
+
+HOW IT WAS CHECKED
+  - Two independent implementations of the standard as references (noble-post-quantum in JavaScript,
+    dilithium-py in Python). They agree with each other byte for byte.
+  - PHP matches both on 40 random keys, messages and contexts:
+    - identical public keys, secret keys and deterministic signatures;
+    - both references verify the PHP signatures, and PHP verifies theirs (40/40 each way);
+    - 300 tampered signatures: PHP rejects exactly what the reference rejects (300/300).
+  - SHAKE checked for every input length 0-410 against Python's hashlib. This caught a real bug in my first
+    version: a message exactly one byte short of a 136/168-byte block got the wrong padding. It is fixed,
+    and a test made with the bug put back fails, so the check is real.
+  - Browser and PHP, both directions: lines signed in the browser verify in PHP and vice versa.
+  - Hybrid attacks, all rejected:
+    - changed amount;
+    - someone else's key for the address;
+    - address swapped to the attacker;
+    - valid ML-DSA with a broken Ed25519 signature, and the reverse;
+    - right Ed25519 key with a wrong ML-DSA key (what a quantum attacker would have).
+
+
+NUMBERS (this machine: PHP 8.3 without JIT, Chromium; your host's numbers come from the check file)
+                                  PHP (plain)    Browser       today (Ed25519)
+  key generation                  ~11 ms         ~4 ms         -
+  sign a v2 line (both)           ~24-36 ms      ~10 ms        <1 ms
+  verify a v2 line (both)         ~11-12 ms      ~3 ms         0.05 ms
+  transfer line size              5,376 bytes                  ~460 bytes
+
+  Correction: I told you about 3.8 KB per line. That was raw bytes. In the ledger the key and signature
+  are base64 text, which makes 5.4 KB. Ways to bring it down are in point 2 below.
+
+
+WHAT THIS MEANS FOR THE FULL MIGRATION (the four decisions)
+  1. Big mints.
+     - Problem: one ML-DSA signature per coin means a 5000-coin mint takes 2-3 minutes in PHP, too long
+       for shared hosting.
+     - Fix: a batch issue line, one signature covering N coins. Each coin's id is derived from the batch
+       line plus its index, so 5000 coins cost one signature.
+  2. Line size.
+     - Send the 1.8 KB key only on an address's first spend. Later lines from that address just refer to
+       the address, which brings them to about 3.6 KB.
+     - Storing the key and signatures as binary in the database (not base64 text) saves another quarter.
+  3. Browser cache (important).
+     - Problem: the page keeps the newest 4000 lines in localStorage, which browsers cap at about 5 MB.
+       4000 v2 lines would be around 15-21 MB.
+     - Fix: move that cache to IndexedDB (much larger limit). The signed checkpoint already means a browser
+       only downloads and verifies the lines after it: about 3 ms each, so 1000 newer lines take ~3 s once.
+  4. Server load.
+     - About 12 ms per v2 line in PHP is roughly 80 new lines per second per PHP worker. Fine for normal
+       traffic, and a full 250-line push takes ~3 s.
+     - Verification happens once when a line arrives, never again.
+
+  Also part of the migration:
+  - wallet file v4 (one 64-byte seed for both keys);
+  - "move my coins to my new v2 address" (coins become PQ-protected one by one);
+  - the dice site and change machine accepting v2 addresses;
+  - the same rules in the Lite Wallet and the node. Qt 5.12 uses OpenSSL 1.1, which has no ML-DSA, so
+    that's a C++ port of this same code, checked against the same test vectors.
+
+
+SUGGESTED NEXT STEPS (each its own milestone, priced before starting)
+  A. Website, PHP + browser (around 200 CAD):
+     - v2 addresses and hybrid lines, accepted next to v1 lines;
+     - key-once-per-address, the batch issue line, the IndexedDB cache, wallet file v4 and "move my coins";
+     - the dice site and change machine accepting v2;
+     - parity and security tests like before.
+  B. Lite Wallet + node (around 150 CAD): ML-DSA in C++ against the same vectors, v2 lines, and parity
+     tests against the PHP.
+
+
+HOST CHECK (please do this once)
+  1. Upload web/pqc-check.php next to your index.php on timepay.ca.
+  2. Open it in the browser.
+  3. Copy the text it shows to me.
+  4. Delete the file.
+  It only reads PHP's settings and times a few signatures. No network, writes nothing.
+  The known-answer line must say PASS. The speed line tells us what your host really does.
+
+
+LICENCES
+  - The algorithm: ML-DSA is a NIST standard (FIPS 204), free to implement, no royalties.
+  - My code (php/mldsa.php, php/evote_v2.php, web/pqc-check.php, the tests): public domain (CC0 1.0). It
+    says so in each file.
+  - web/evote-pq.min.js: the noble libraries, MIT licence. Free to use and change, but the licence text
+    must stay with the code (it's at the top of the file). If you want everything public domain, Phase A
+    can replace it with a JavaScript port of my PHP code, checked against the same vectors.
+  - dilithium-py (MIT) was only used here for testing, not shipped.

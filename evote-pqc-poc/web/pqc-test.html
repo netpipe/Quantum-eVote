@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EVOTE PQC test</title>
+<style>
+:root { --bg:#f6f7f9; --fg:#1b1f24; --mut:#5b6470; --ok:#1a7f37; --bad:#c62828; --card:#fff; --line:#dde1e6; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111418; --fg:#e7eaee; --mut:#9aa4b0; --ok:#4ac26b; --bad:#ff6b6b; --card:#1a1f25; --line:#2a313a; } }
+body { margin:0; padding:24px 16px; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+main { max-width:860px; margin:0 auto; } h1 { font-size:20px; margin:0 0 4px; } p.sub { color:var(--mut); margin:0 0 18px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:12px 0; }
+.row { display:flex; justify-content:space-between; gap:12px; padding:6px 0; border-bottom:1px solid var(--line); } .row:last-child { border:0; }
+.pass { color:var(--ok); font-weight:600; } .fail { color:var(--bad); font-weight:600; } .num { font-variant-numeric:tabular-nums; }
+button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+</style></head>
+<body><main>
+<h1>EVOTE post-quantum test (v2 hybrid lines)</h1>
+<p class="sub">ML-DSA-44 (FIPS 204) + Ed25519 in this browser, cross-checked with the PHP server. Nothing here touches the live ledger.</p>
+<button id="run">Run again</button>
+<div class="card" id="checks"></div>
+<div class="card" id="speed"></div>
+<script src="evote-pq.min.js"></script>
+<script>
+const { ml_dsa44, ed25519, sha256 } = window.EvotePQ;
+const enc = s => new TextEncoder().encode(s), hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+const b64 = b => { let s = ''; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+const CTX = enc('EVOTE-v2');
+function keyFromSeed(seed64) {
+  const edSeed = seed64.slice(0, 32), pq = ml_dsa44.keygen(seed64.slice(32, 64)), edPk = ed25519.getPublicKey(edSeed);
+  const bundle = cat(edPk, pq.publicKey);
+  return { edSeed, edPk, pqSk: pq.secretKey, pqPk: pq.publicKey, bundle, address: 'E2' + hex(sha256(cat(enc('EVOTE-ADDR-v2'), bundle))) };
+}
+function makeLine(k, type, fields) {
+  const payload = [type, '2', k.address, String(Math.floor(Date.now() / 1000)), b64(crypto.getRandomValues(new Uint8Array(16))), ...fields].join('|');
+  const m = enc(payload);
+  return payload + '|' + b64(k.bundle) + '|' + b64(ed25519.sign(m, k.edSeed)) + '|' + b64(ml_dsa44.sign(m, k.pqSk, { context: CTX }));
+}
+function verifyLine(line) {
+  const p = line.trim().split('|'); if (p.length < 9 || p[1] !== '2' || !/^E2[0-9a-f]{64}$/.test(p[2])) return false;
+  let pq, ed, bundle; try { pq = unb64(p.pop()); ed = unb64(p.pop()); bundle = unb64(p.pop()); } catch (e) { return false; }
+  if (bundle.length !== 1344 || ed.length !== 64 || pq.length !== 2420) return false;
+  if ('E2' + hex(sha256(cat(enc('EVOTE-ADDR-v2'), bundle))) !== p[2]) return false;
+  const m = enc(p.join('|'));
+  return ed25519.verify(ed, m, bundle.slice(0, 32)) && ml_dsa44.verify(pq, m, bundle.slice(32), { context: CTX });
+}
+const post = (a, body) => fetch('pqc-api.php?a=' + a, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json());
+const time = (n, f) => { const t = performance.now(); for (let i = 0; i < n; i++) f(i); return (performance.now() - t) / n; };
+async function run() {
+  const C = document.getElementById('checks'), S = document.getElementById('speed'); C.innerHTML = '<b>Checks</b>'; S.innerHTML = '<b>Speed and size</b>';
+  const results = [];
+  const add = (name, ok) => { results.push({ name, ok }); C.insertAdjacentHTML('beforeend', `<div class="row"><span>${name}</span><span class="${ok ? 'pass' : 'fail'}">${ok ? 'PASS' : 'FAIL'}</span></div>`); };
+  const a = keyFromSeed(crypto.getRandomValues(new Uint8Array(64))), b = keyFromSeed(crypto.getRandomValues(new Uint8Array(64)));
+  const line = makeLine(a, 'SIGNED_TRANSFER', [hex(crypto.getRandomValues(new Uint8Array(32))), b.address, '5', String(Math.floor(Date.now() / 1000) + 3600)]);
+  add('browser verifies its own v2 line', verifyLine(line));
+  const pv = await post('verify', { line });
+  add('PHP server verifies the browser-made line', pv.valid === true && pv.address === a.address);
+  const pm = await post('make');
+  add('browser verifies a PHP-made line', verifyLine(pm.line));
+  const t = line.split('|'); t[7] = '6';
+  add('changed amount rejected in the browser', !verifyLine(t.join('|')));
+  const tv = await post('verify', { line: t.join('|') });
+  add('changed amount rejected by PHP', tv.valid === false);
+  const u = line.split('|'); const pq = unb64(u[u.length - 1]); pq[777] ^= 1; u[u.length - 1] = b64(pq);
+  add('broken ML-DSA signature rejected (browser + PHP)', !verifyLine(u.join('|')) && (await post('verify', { line: u.join('|') })).valid === false);
+  const kg = time(3, () => keyFromSeed(crypto.getRandomValues(new Uint8Array(64))));
+  const mk = time(5, () => makeLine(a, 'SIGNED_TRANSFER', ['00', b.address, '5', '9999999999']));
+  const vf = time(10, () => verifyLine(line));
+  const rows = [['v2 key (Ed25519 + ML-DSA-44)', kg.toFixed(1) + ' ms'], ['make + sign a v2 line', mk.toFixed(1) + ' ms'], ['verify a v2 line', vf.toFixed(1) + ' ms'],
+    ['PHP: make a line', pm.ms + ' ms'], ['PHP: verify a line', pv.ms + ' ms'], ['v2 transfer line size', line.length + ' bytes'], ['address length', a.address.length + ' characters']];
+  for (const [k, v] of rows) S.insertAdjacentHTML('beforeend', `<div class="row"><span>${k}</span><span class="num">${v}</span></div>`);
+  window.PQ_RESULT = { results, browser: { keygen: kg, make: mk, verify: vf }, php: { make: pm.ms, verify: pv.ms }, size: line.length };
+}
+document.getElementById('run').onclick = run; run();
+</script>
+</main></body></html>

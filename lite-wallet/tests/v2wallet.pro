@@ -1,0 +1,8 @@
+QT += core network sql
+QT -= gui
+CONFIG += c++14 console
+CONFIG -= app_bundle
+TARGET = v2wallet
+SOURCES += v2wallet.cpp ../src/core.cpp ../src/mldsa.cpp ../src/ledger.cpp
+HEADERS += ../src/core.h ../src/mldsa.h ../src/ledger.h
+LIBS += -lssl -lcrypto
