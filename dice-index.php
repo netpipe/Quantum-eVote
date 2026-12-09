@@ -97,14 +97,15 @@ function raw_from_pub_id(string $id): ?string {
 /* Opens an evote-wallet.json file (v2 legacy stream or v3) exactly like the EVOTE wallet does. */
 function wallet_decrypt(array $f, string $pass): array {
     if (($f['format'] ?? '') !== 'evote-wallet') throw new RuntimeException('not an EVOTE wallet file');
-    $v3 = (int)($f['version'] ?? 2) === 3;
+    $ver = (int)($f['version'] ?? 2); $v3 = $ver === 3 || $ver === 4;     // v4 = v3 + a post-quantum key (the Ed25519 key is used here)
+    if ($ver > 4) throw new RuntimeException("wallet file version $ver is newer than this page");
     $salt = base64_decode((string)($f['kdf']['salt'] ?? ''), true); $nonce = base64_decode((string)($f['nonce'] ?? ''), true);
     $ct = base64_decode((string)($f['ct'] ?? ''), true); $tag = base64_decode((string)($f['tag'] ?? ''), true);
     $iter = (int)($f['kdf']['iter'] ?? 60000);
     if ($salt === false || $nonce === false || $ct === false || $tag === false || $iter < 1000 || $iter > 5000000) throw new RuntimeException('damaged wallet file');
     $dk = hash_pbkdf2('sha256', $pass, $salt, $iter, 64, true);
     [$kE, $kM] = [substr($dk, 0, 32), substr($dk, 32)];
-    $want = hash_hmac('sha256', ($v3 ? 'evote-wallet-v3' : 'evote-wallet-v2') . $salt . $nonce . $ct, $kM, true);
+    $want = hash_hmac('sha256', ($ver === 4 ? 'evote-wallet-v4' : ($v3 ? 'evote-wallet-v3' : 'evote-wallet-v2')) . $salt . $nonce . $ct, $kM, true);
     if (!hash_equals($want, $tag)) throw new RuntimeException('wrong passphrase');
     $plain = '';
     $step = $v3 ? 32 : 64;
