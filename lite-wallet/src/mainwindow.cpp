@@ -64,7 +64,14 @@ QWidget *MainWindow::buildWalletTab() {
     connect(copyBtn, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(key.id); walletStatus->setText("Address copied."); });
     ar->addWidget(new QLabel("Address")); ar->addWidget(addrEdit, 1); ar->addWidget(copyBtn);
     wf->addLayout(ar);
-    walletStatus = new QLabel("Open an evote-wallet.json (old v2 or new v3 files both work) or create a new one.");
+    e2Row = new QWidget; auto *er = new QHBoxLayout(e2Row); er->setContentsMargins(0, 0, 0, 0);
+    e2Edit = new QLineEdit; e2Edit->setReadOnly(true); e2Edit->setObjectName("e2Edit");
+    auto *copyE2 = new QPushButton("Copy E2 address"); copyE2->setObjectName("copyE2");
+    connect(copyE2, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(addr2); walletStatus->setText("E2 address copied."); });
+    er->addWidget(new QLabel("E2 address")); er->addWidget(e2Edit, 1); er->addWidget(copyE2);
+    e2Row->setToolTip("Post-quantum address (Ed25519 + ML-DSA-44). Coins sent here can only be moved with a hybrid signature.");
+    e2Row->hide(); wf->addWidget(e2Row);
+    walletStatus = new QLabel("Open an evote-wallet.json (v2, v3 and v4 post-quantum files all work) or create a new one.");
     walletStatus->setWordWrap(true); wf->addWidget(walletStatus);
     wf->addWidget(note("Your key never leaves this app: transfers and votes are signed here and only the signed lines are sent."));
     v->addWidget(wal); v->addStretch();
@@ -77,10 +84,11 @@ bool MainWindow::openWalletJson(const QByteArray &json, const QString &pass) {
     try {
         const WalletInfo w = walletDecrypt(QJsonDocument::fromJson(json).object(), pass);
         key = w.key; label = w.label; addrEdit->setText(key.id); addrEdit->setCursorPosition(0); addrEdit->setToolTip(shortAddr(key.id));
+        addr2 = w.addr2; e2Edit->setText(addr2); e2Edit->setCursorPosition(0); e2Row->setVisible(!addr2.isEmpty());
         walletStatus->setText(QString("Unlocked \"%1\" (wallet file v%2).%3").arg(label).arg(w.version)
             .arg(w.version == 2 ? " This is an old v2 file: use \"Create new wallet\" style saving below to re-save it as v3."
-                 : w.version == 4 ? QString(" It also has the E2 (post-quantum) address %1 - you can receive at it and check its coins;"
-                                            " sending from it is done on the website for now.").arg(shortId(w.addr2, 10)) : QString()));
+                 : w.version == 4 ? QString(" It also has an E2 (post-quantum) address (shown above) - you can receive at it;"
+                                            " sending from it is done on the website for now.") : QString()));
         coins.clear(); showCoins("");
         return true;
     } catch (const std::exception &e) { walletStatus->setText(QString("Could not open the wallet: ") + e.what()); return false; }
@@ -88,7 +96,7 @@ bool MainWindow::openWalletJson(const QByteArray &json, const QString &pass) {
 QByteArray MainWindow::createWallet(const QString &lbl, const QString &pass) {
     const Key k = generateKey();
     const QByteArray file = QJsonDocument(walletEncrypt(k, pass, lbl)).toJson();
-    key = k; label = lbl; addrEdit->setText(key.id); addrEdit->setCursorPosition(0);
+    key = k; label = lbl; addrEdit->setText(key.id); addrEdit->setCursorPosition(0); addr2.clear(); e2Edit->clear(); e2Row->hide();
     walletStatus->setText(QString("New wallet \"%1\" created and saved (v3). Keep a backup of the file - there is no other copy of the key.").arg(lbl));
     coins.clear(); showCoins("");
     return file;
@@ -98,7 +106,7 @@ void MainWindow::onOpenWallet() {
     if (f.isEmpty()) return;
     QFile x(f); x.open(QIODevice::ReadOnly);
     const QByteArray json = x.readAll();
-    if (openWalletJson(json, passEdit->text()) && QJsonDocument::fromJson(json).object().value("version").toInt(2) != 3 &&
+    if (openWalletJson(json, passEdit->text()) && QJsonDocument::fromJson(json).object().value("version").toInt(2) < 3 &&
         QMessageBox::question(this, "Old wallet file", "This is an old v2 wallet file, which leaves half of the key unencrypted. Save a fixed v3 copy now?") == QMessageBox::Yes) {
         const QString out = QFileDialog::getSaveFileName(this, "Save v3 wallet", "evote-wallet-v3.json", "EVOTE wallet (*.json)");
         if (!out.isEmpty()) { QFile o(out); o.open(QIODevice::WriteOnly); o.write(QJsonDocument(walletEncrypt(key, passEdit->text(), label)).toJson());

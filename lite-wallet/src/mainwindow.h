@@ -62,6 +62,9 @@ private:
     bool cancelSync = false;
 
     QLineEdit *serverEdit = nullptr, *addrEdit = nullptr, *passEdit = nullptr, *toEdit = nullptr;
+    QLineEdit *e2Edit = nullptr;              // the wallet's E2 (post-quantum) address, v4 files
+    QWidget *e2Row = nullptr;
+    QString addr2;
     QSpinBox *weightSpin = nullptr, *hoursSpin = nullptr;
     QProgressBar *syncBar = nullptr;
     QPushButton *syncBtn = nullptr, *cancelBtn = nullptr;
