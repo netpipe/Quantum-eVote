@@ -124,7 +124,9 @@ static QByteArray stream(const QByteArray &kE, const QByteArray &nonce, const QB
 }
 WalletInfo walletDecrypt(const QJsonObject &f, const QString &pass) {
     if (f.value("format").toString() != "evote-wallet") throw std::runtime_error("not an EVOTE wallet file");
-    const bool v3 = f.value("version").toInt(2) == 3;
+    const int ver = f.value("version").toInt(2);
+    if (ver > 4) throw std::runtime_error("wallet file version " + std::to_string(ver) + " is newer than this app");
+    const bool v3 = ver == 3 || ver == 4;              // v4 = v3 + a post-quantum (ML-DSA-44) key, own MAC label
     const QJsonObject kdf = f.value("kdf").toObject();
     const QByteArray salt = QByteArray::fromBase64(kdf.value("salt").toString().toLatin1());
     const QByteArray nonce = QByteArray::fromBase64(f.value("nonce").toString().toLatin1());
@@ -134,7 +136,7 @@ WalletInfo walletDecrypt(const QJsonObject &f, const QString &pass) {
     if (salt.isEmpty() || nonce.isEmpty() || ct.isEmpty() || tag.size() != 32 || iter < 1000 || iter > 5000000) throw std::runtime_error("damaged wallet file");
     const QByteArray dk = pbkdf2Sha256(pass.toUtf8(), salt, iter, 64);
     const QByteArray kE = dk.left(32), kM = dk.mid(32);
-    const QByteArray want = hmacSha256(kM, QByteArray(v3 ? "evote-wallet-v3" : "evote-wallet-v2") + salt + nonce + ct);
+    const QByteArray want = hmacSha256(kM, QByteArray(ver == 4 ? "evote-wallet-v4" : v3 ? "evote-wallet-v3" : "evote-wallet-v2") + salt + nonce + ct);
     if (CRYPTO_memcmp(want.constData(), tag.constData(), 32) != 0) throw std::runtime_error("wrong passphrase");
     const QJsonObject data = QJsonDocument::fromJson(stream(kE, nonce, ct, v3)).object();
     WalletInfo w;
@@ -143,7 +145,15 @@ WalletInfo walletDecrypt(const QJsonObject &f, const QString &pass) {
     if (w.key.id != f.value("pub").toString()) throw std::runtime_error("wallet public key mismatch");
     w.label = data.value("label").toString(f.value("label").toString());
     w.created = qint64(data.value("created").toDouble(f.value("created").toDouble()));
-    w.version = v3 ? 3 : 2;
+    w.version = ver == 4 ? 4 : v3 ? 3 : 2;
+    if (ver == 4) {
+        w.pqSeed = QByteArray::fromHex(data.value("pq_seed").toString().toLatin1());
+        QByteArray pk, sk;
+        if (w.pqSeed.size() != 32 || !mldsa::keygen(w.pqSeed, pk, sk)) throw std::runtime_error("wallet file is missing its post-quantum key");
+        w.addr2 = "E2" + QString::fromLatin1(sha256(QByteArray("EVOTE-ADDR-v2") + w.key.pubRaw + pk).toHex());
+        if (w.addr2 != data.value("addr").toString() || (f.contains("addr") && w.addr2 != f.value("addr").toString()))
+            throw std::runtime_error("wallet E2 address mismatch");
+    }
     return w;
 }
 QJsonObject walletEncrypt(const Key &k, const QString &pass, const QString &label, qint64 created) {

@@ -78,7 +78,9 @@ bool MainWindow::openWalletJson(const QByteArray &json, const QString &pass) {
         const WalletInfo w = walletDecrypt(QJsonDocument::fromJson(json).object(), pass);
         key = w.key; label = w.label; addrEdit->setText(key.id); addrEdit->setCursorPosition(0); addrEdit->setToolTip(shortAddr(key.id));
         walletStatus->setText(QString("Unlocked \"%1\" (wallet file v%2).%3").arg(label).arg(w.version)
-            .arg(w.version == 2 ? " This is an old v2 file: use \"Create new wallet\" style saving below to re-save it as v3." : ""));
+            .arg(w.version == 2 ? " This is an old v2 file: use \"Create new wallet\" style saving below to re-save it as v3."
+                 : w.version == 4 ? QString(" It also has the E2 (post-quantum) address %1 - you can receive at it and check its coins;"
+                                            " sending from it is done on the website for now.").arg(shortId(w.addr2, 10)) : QString()));
         coins.clear(); showCoins("");
         return true;
     } catch (const std::exception &e) { walletStatus->setText(QString("Could not open the wallet: ") + e.what()); return false; }

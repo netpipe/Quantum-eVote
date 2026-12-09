@@ -38,7 +38,8 @@ QString shortId(const QString &s, int n = 8);
 QString shortAddr(const QString &id);               // readable short form of an address (raw key hex)
 
 // ---------------------------------------------------------------- wallet file (evote-wallet.json)
-struct WalletInfo { Key key; QString label; qint64 created = 0; int version = 0; };
+struct WalletInfo { Key key; QString label; qint64 created = 0; int version = 0;
+                    QByteArray pqSeed; QString addr2; };   // v4: ML-DSA-44 seed + the wallet's E2 address
 // Opens v2 (legacy) and v3 files exactly like the website. Throws std::runtime_error with a readable message.
 WalletInfo walletDecrypt(const QJsonObject &file, const QString &passphrase);
 QJsonObject walletEncrypt(const Key &k, const QString &passphrase, const QString &label, qint64 created = 0); // always v3
