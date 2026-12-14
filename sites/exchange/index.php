@@ -178,6 +178,23 @@ function initDb(): PDO
         $pdo->exec("ALTER TABLE users ADD COLUMN evote_addr TEXT NOT NULL DEFAULT ''");   // last EVOTE address seen for the user
     }
 
+    // API keys for bots / apps: the secret is shown once and only its SHA-256 is stored
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS api_keys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            key_id TEXT UNIQUE NOT NULL,
+            secret_hash TEXT NOT NULL,
+            perms TEXT NOT NULL DEFAULT 'read',
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            last_used INTEGER NOT NULL DEFAULT 0,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            rl_window INTEGER NOT NULL DEFAULT 0,
+            rl_count INTEGER NOT NULL DEFAULT 0
+        );
+    ");
+
     return $pdo;
 }
 
@@ -1121,6 +1138,30 @@ function handlePost(PDO $pdo): void
             redirect('dashboard');
             break;
 
+        case 'api_key_create':
+            $user = requireUser($pdo);
+            $label = mb_substr(trim((string)($_POST['label'] ?? '')), 0, 40);
+            $perms = ($_POST['perms'] ?? 'read') === 'trade' ? 'trade' : 'read';
+            if ((int)val($pdo, "SELECT COUNT(*) FROM api_keys WHERE user_id = ? AND revoked = 0", [(int)$user['id']]) >= API_MAX_KEYS) {
+                setFlash('error', 'You already have ' . API_MAX_KEYS . ' active API keys - revoke one first.');
+                redirect('dashboard');
+            }
+            $keyId = 'ek_' . bin2hex(random_bytes(6));
+            $secret = bin2hex(random_bytes(20));
+            q($pdo, "INSERT INTO api_keys (user_id, key_id, secret_hash, perms, label, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+              [(int)$user['id'], $keyId, hash('sha256', $secret), $perms, $label, time()]);
+            $_SESSION['new_api_key'] = $keyId . '.' . $secret;     // shown once on the next page
+            setFlash('success', 'API key created - copy it now, it won\'t be shown again.');
+            redirect('dashboard');
+            break;
+
+        case 'api_key_revoke':
+            $user = requireUser($pdo);
+            q($pdo, "UPDATE api_keys SET revoked = 1 WHERE user_id = ? AND key_id = ?", [(int)$user['id'], (string)($_POST['key_id'] ?? '')]);
+            setFlash('success', 'API key revoked.');
+            redirect('dashboard');
+            break;
+
         case 'admin_fund_bot':               // move free house EVOTE into the bot's trading budget (or back)
             requireAdmin($pdo);
             $amount = (float)($_POST['amount'] ?? 0);
@@ -1325,179 +1366,472 @@ function handlePost(PDO $pdo): void
     ------------------------------------------------------------
 */
 
+function fnum($value, int $max = 8): string
+{
+    // compact number: up to $max decimals, trailing zeros dropped
+    $v = (float)$value;
+    $s = number_format($v, $max, '.', ',');
+    if (strpos($s, '.') !== false) $s = rtrim(rtrim($s, '0'), '.');
+    return $s === '-0' ? '0' : $s;
+}
+
+/*
+    ------------------------------------------------------------
+    Market data (candles, ticker, order book) - read-only, public
+    ------------------------------------------------------------
+*/
+
+function tradeTs(string $createdAt): int
+{
+    return (int)strtotime($createdAt . ' UTC');       // trades.created_at is SQLite datetime('now') = UTC
+}
+
+function coinRefPrice(array $coin): float
+{
+    $p = (float)($coin['last_price'] ?? 0);
+    return $p > 0 ? $p : (float)$coin['initial_price'];
+}
+
+/* OHLC candles [t, open, high, low, close, volume] for the last $n buckets of $tf seconds.
+   Buckets without trades carry the previous close (flat, volume 0) so the time axis stays even. */
+function coinCandles(PDO $pdo, array $coin, int $tf, int $n = 120): array
+{
+    $now = time();
+    $end = intdiv($now, $tf) * $tf;
+    $start = $end - ($n - 1) * $tf;
+    $sinceTxt = gmdate('Y-m-d H:i:s', $start);
+    $prev = val($pdo, "SELECT price FROM trades WHERE coin_id = ? AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT 1", [(int)$coin['id'], $sinceTxt]);
+    $rows = fetch_all($pdo, "SELECT price, amount, created_at FROM trades WHERE coin_id = ? AND created_at >= ? ORDER BY created_at ASC, id ASC LIMIT 50000", [(int)$coin['id'], $sinceTxt]);
+    $byBucket = [];
+    foreach ($rows as $r) {
+        $b = intdiv(tradeTs($r['created_at']), $tf) * $tf;
+        $p = (float)$r['price']; $a = (float)$r['amount'];
+        if (!isset($byBucket[$b])) { $byBucket[$b] = [$b, $p, $p, $p, $p, $a]; continue; }
+        $c = &$byBucket[$b];
+        $c[2] = max($c[2], $p); $c[3] = min($c[3], $p); $c[4] = $p; $c[5] += $a;
+        unset($c);
+    }
+    $close = $prev !== null && $prev !== false ? (float)$prev : ($rows ? (float)$rows[0]['price'] : (float)$coin['initial_price']);
+    $out = [];
+    for ($t = $start; $t <= $end; $t += $tf) {
+        if (isset($byBucket[$t])) {
+            $c = $byBucket[$t];
+            $c[1] = $close;                                   // open = previous close (continuous candles)
+            $c[2] = max($c[2], $close); $c[3] = min($c[3], $close);
+            $out[] = $c; $close = $c[4];
+        } else {
+            $out[] = [$t, $close, $close, $close, $close, 0.0];
+        }
+    }
+    return ['candles' => $out, 'has_trades' => (bool)$rows || ($prev !== null && $prev !== false)];
+}
+
+function coinTicker(PDO $pdo, array $coin): array
+{
+    $since = gmdate('Y-m-d H:i:s', time() - 86400);
+    $last = coinRefPrice($coin);
+    $open = val($pdo, "SELECT price FROM trades WHERE coin_id = ? AND created_at < ? ORDER BY id DESC LIMIT 1", [(int)$coin['id'], $since]);
+    if ($open === null || $open === false) {
+        $open = val($pdo, "SELECT price FROM trades WHERE coin_id = ? AND created_at >= ? ORDER BY id ASC LIMIT 1", [(int)$coin['id'], $since]);
+    }
+    $open = ($open === null || $open === false) ? (float)$coin['initial_price'] : (float)$open;
+    $agg = fetch_one($pdo, "SELECT MAX(price) hi, MIN(price) lo, COALESCE(SUM(amount),0) vol, COALESCE(SUM(amount*price),0) qvol, COUNT(*) n
+                            FROM trades WHERE coin_id = ? AND created_at >= ?", [(int)$coin['id'], $since]);
+    return [
+        'last' => $last, 'open' => $open,
+        'change_pct' => $open > 0 ? ($last - $open) / $open * 100 : 0.0,
+        'high' => $agg['hi'] !== null ? (float)$agg['hi'] : $last, 'low' => $agg['lo'] !== null ? (float)$agg['lo'] : $last,
+        'volume' => (float)$agg['vol'], 'quote_volume' => (float)$agg['qvol'], 'trades' => (int)$agg['n'],
+    ];
+}
+
+function coinBook(PDO $pdo, int $coinId, int $depth = 14): array
+{
+    $side = function (string $s, string $order) use ($pdo, $coinId, $depth) {
+        return array_map(fn($r) => [(float)$r['price'], (float)$r['remaining']], fetch_all($pdo,
+            "SELECT price, SUM(amount - filled) AS remaining FROM orders
+             WHERE coin_id = ? AND side = ? AND status IN ('open','partial')
+             GROUP BY price HAVING SUM(amount - filled) > 0 ORDER BY price $order LIMIT $depth", [$coinId, $s]));
+    };
+    return ['asks' => $side('sell', 'ASC'), 'bids' => $side('buy', 'DESC')];
+}
+
+function coinTrades(PDO $pdo, int $coinId, int $n = 30): array
+{
+    return array_map(fn($t) => ['id' => (int)$t['id'], 'price' => (float)$t['price'], 'amount' => (float)$t['amount'], 'ts' => tradeTs($t['created_at']),
+                                'side' => (int)$t['buy_order_id'] > (int)$t['sell_order_id'] ? 'buy' : 'sell'],
+        fetch_all($pdo, "SELECT * FROM trades WHERE coin_id = ? ORDER BY id DESC LIMIT $n", [$coinId]));
+}
+
+define('API_RATE_PER_MIN', 120);     // requests per minute per API key
+define('API_MAX_KEYS', 10);          // keys per user
+
+function apiOut(array $a, int $code = 200): void
+{
+    http_response_code($code);
+    echo json_encode($a);
+    exit;
+}
+
+function apiFail(string $err, int $code = 400): void
+{
+    apiOut(['ok' => false, 'err' => $err], $code);
+}
+
+/* Bots authenticate with  Authorization: Bearer ek_xxxxxxxxxxxx.SECRET  (or X-API-Key: ...).
+   Never with the browser session: a logged-in cookie can't be used to call the API. */
+function apiAuth(PDO $pdo, string $need): array
+{
+    $h = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+    $tok = stripos($h, 'Bearer ') === 0 ? trim(substr($h, 7)) : trim((string)($_SERVER['HTTP_X_API_KEY'] ?? ''));
+    if (!preg_match('/^(ek_[0-9a-f]{12})\.([0-9a-f]{40})$/', $tok, $m)) apiFail('API key required (Authorization: Bearer ek_....secret)', 401);
+    $k = fetch_one($pdo, "SELECT * FROM api_keys WHERE key_id = ?", [$m[1]]);
+    if (!$k || (int)$k['revoked'] || !hash_equals((string)$k['secret_hash'], hash('sha256', $m[2]))) apiFail('invalid or revoked API key', 401);
+    if ($need === 'trade' && $k['perms'] !== 'trade') apiFail('this API key is read-only', 403);
+    $now = time();                    // rate limit per key, per minute
+    $st = $pdo->prepare("UPDATE api_keys SET rl_count = CASE WHEN rl_window = ? THEN rl_count + 1 ELSE 1 END, rl_window = ?, last_used = ? WHERE id = ?");
+    $w = intdiv($now, 60);
+    $st->execute([$w, $w, $now, (int)$k['id']]);
+    if ((int)val($pdo, "SELECT rl_count FROM api_keys WHERE id = ?", [(int)$k['id']]) > API_RATE_PER_MIN) apiFail('rate limit: ' . API_RATE_PER_MIN . ' requests per minute per key', 429);
+    $user = fetch_one($pdo, "SELECT * FROM users WHERE id = ?", [(int)$k['user_id']]);
+    if (!$user || (int)$user['is_bot']) apiFail('invalid API key', 401);
+    return $user + ['_perms' => $k['perms'], '_key' => $k['key_id']];
+}
+
+function apiInput(): array
+{
+    $raw = (string)file_get_contents('php://input');
+    $j = $raw !== '' ? json_decode($raw, true) : null;
+    return is_array($j) ? $j : $_POST;
+}
+
+function orderView(array $o): array
+{
+    return ['id' => (int)$o['id'], 'coin_id' => (int)$o['coin_id'], 'symbol' => $o['symbol'] ?? null, 'side' => $o['side'],
+            'price' => (float)$o['price'], 'amount' => (float)$o['amount'], 'filled' => (float)$o['filled'],
+            'status' => $o['status'], 'created_at' => tradeTs((string)$o['created_at'])];
+}
+
+/* Private endpoints (need an API key): me, balances, orders, mytrades, order (POST), cancel (POST). */
+function handlePrivateApi(PDO $pdo, string $fn): void
+{
+    $post = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST';
+    if (in_array($fn, ['order', 'cancel'], true) && !$post) apiFail($fn . ' needs POST', 405);
+    $user = apiAuth($pdo, in_array($fn, ['order', 'cancel'], true) ? 'trade' : 'read');
+    $uid = (int)$user['id'];
+    switch ($fn) {
+        case 'me':
+            apiOut(['ok' => true, 'email' => $user['email'], 'key' => $user['_key'], 'perms' => $user['_perms'], 'quote_asset' => QUOTE_ASSET]);
+        case 'balances':
+            $rows = fetch_all($pdo, "SELECT asset, available, reserved FROM balances WHERE user_id = ? ORDER BY asset", [$uid]);
+            apiOut(['ok' => true, 'balances' => array_map(fn($r) => ['asset' => $r['asset'], 'available' => (float)$r['available'], 'reserved' => (float)$r['reserved']], $rows)]);
+        case 'orders':
+            $coin = (int)($_GET['coin'] ?? 0); $all = ($_GET['status'] ?? 'open') === 'all';
+            $sql = "SELECT o.*, c.symbol FROM orders o JOIN coins c ON c.id = o.coin_id WHERE o.user_id = ?"
+                 . ($all ? '' : " AND o.status IN ('open','partial')") . ($coin ? ' AND o.coin_id = ?' : '') . " ORDER BY o.id DESC LIMIT 200";
+            apiOut(['ok' => true, 'orders' => array_map('orderView', fetch_all($pdo, $sql, $coin ? [$uid, $coin] : [$uid]))]);
+        case 'mytrades':
+            $coin = (int)($_GET['coin'] ?? 0); $lim = max(1, min(500, (int)($_GET['limit'] ?? 100)));
+            $rows = fetch_all($pdo, "SELECT t.*, c.symbol, b.user_id AS buyer, s.user_id AS seller FROM trades t
+                                     JOIN coins c ON c.id = t.coin_id
+                                     LEFT JOIN orders b ON b.id = t.buy_order_id LEFT JOIN orders s ON s.id = t.sell_order_id
+                                     WHERE (b.user_id = ? OR s.user_id = ?)" . ($coin ? ' AND t.coin_id = ?' : '') . " ORDER BY t.id DESC LIMIT $lim",
+                                $coin ? [$uid, $uid, $coin] : [$uid, $uid]);
+            apiOut(['ok' => true, 'trades' => array_map(fn($t) => ['id' => (int)$t['id'], 'coin_id' => (int)$t['coin_id'], 'symbol' => $t['symbol'],
+                'side' => (int)$t['buyer'] === $uid ? 'buy' : 'sell', 'price' => (float)$t['price'], 'amount' => (float)$t['amount'],
+                'total' => (float)$t['price'] * (float)$t['amount'], 'ts' => tradeTs((string)$t['created_at'])], $rows)]);
+        case 'order':
+            $in = apiInput();
+            $coinId = (int)($in['coin'] ?? $in['coin_id'] ?? 0);
+            $side = strtolower((string)($in['side'] ?? ''));
+            $amount = (float)($in['amount'] ?? 0); $price = (float)($in['price'] ?? 0);
+            if (!in_array($side, ['buy', 'sell'], true)) apiFail('side must be buy or sell');
+            if (!is_finite($amount) || !is_finite($price)) apiFail('amount and price must be numbers');
+            try {
+                $id = eg_lock(fn() => placeOrder($pdo, $uid, $coinId, $side, $amount, $price));
+            } catch (Throwable $e) {
+                apiFail($e->getMessage());
+            }
+            $o = fetch_one($pdo, "SELECT o.*, c.symbol FROM orders o JOIN coins c ON c.id = o.coin_id WHERE o.id = ?", [$id]);
+            apiOut(['ok' => true, 'order' => orderView($o)]);
+        case 'cancel':
+            $in = apiInput();
+            $oid = (int)($in['order_id'] ?? $in['id'] ?? 0);
+            $o = fetch_one($pdo, "SELECT * FROM orders WHERE id = ? AND user_id = ?", [$oid, $uid]);
+            if (!$o) apiFail('no such order of yours', 404);
+            try {
+                eg_lock(fn() => cancelOrder($pdo, $oid, $uid, false));
+            } catch (Throwable $e) {
+                apiFail($e->getMessage());
+            }
+            $o = fetch_one($pdo, "SELECT o.*, c.symbol FROM orders o JOIN coins c ON c.id = o.coin_id WHERE o.id = ?", [$oid]);
+            apiOut(['ok' => true, 'order' => orderView($o)]);
+    }
+}
+
+/* ?page=api&fn=...  -> JSON. Public: market, coin. Private (API key): me, balances, orders, mytrades, order, cancel. */
+function handleApi(PDO $pdo): void
+{
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    $fn = (string)($_GET['fn'] ?? '');
+    if (in_array($fn, ['me', 'balances', 'orders', 'mytrades', 'order', 'cancel'], true)) {
+        handlePrivateApi($pdo, $fn);
+    }
+    if ($fn === 'coin') {
+        $coin = fetch_one($pdo, "SELECT * FROM coins WHERE id = ?", [(int)($_GET['coin'] ?? 0)]);
+        if (!$coin) { http_response_code(404); echo json_encode(['ok' => false, 'err' => 'no such coin']); exit; }
+        $tf = (int)($_GET['tf'] ?? 300);
+        if (!in_array($tf, [60, 300, 900, 3600, 14400, 86400], true)) $tf = 300;
+        echo json_encode(['ok' => true, 'ticker' => coinTicker($pdo, $coin), 'tf' => $tf] + coinCandles($pdo, $coin, $tf)
+                         + ['book' => coinBook($pdo, (int)$coin['id']), 'trades' => coinTrades($pdo, (int)$coin['id'])]);
+        exit;
+    }
+    if ($fn === 'market') {
+        $out = [];
+        foreach (fetch_all($pdo, "SELECT * FROM coins WHERE status = 'active' ORDER BY id") as $coin) {
+            $out[] = ['id' => (int)$coin['id'], 'symbol' => $coin['symbol']] + coinTicker($pdo, $coin);
+        }
+        echo json_encode(['ok' => true, 'coins' => $out]);
+        exit;
+    }
+    http_response_code(404);
+    echo json_encode(['ok' => false, 'err' => 'unknown fn']);
+    exit;
+}
+
+function sparkline(array $closes, bool $up): string
+{
+    if (count($closes) < 2) return '';
+    $min = min($closes); $max = max($closes); $span = $max - $min ?: 1;
+    $w = 120; $h = 32; $pts = [];
+    foreach (array_values($closes) as $i => $c) {
+        $pts[] = round($i * $w / (count($closes) - 1), 1) . ',' . round($h - 3 - ($c - $min) / $span * ($h - 6), 1);
+    }
+    $col = $up ? 'var(--up)' : 'var(--down)';
+    return '<svg class="spark" viewBox="0 0 ' . $w . ' ' . $h . '" preserveAspectRatio="none"><polyline fill="none" stroke="' . $col . '" stroke-width="1.6" points="' . implode(' ', $pts) . '"/></svg>';
+}
+
 function renderHeader(string $page, ?array $user): void
 {
+    global $pdo;
+    $evoteAvail = null;
+    if ($user) {
+        $evoteAvail = (float)(val($pdo, "SELECT available FROM balances WHERE user_id = ? AND asset = ?", [(int)$user['id'], QUOTE_ASSET]) ?? 0);
+    }
+    $nav = function (string $p, string $label) use ($page) {
+        return '<a href="?page=' . $p . '" class="' . ($page === $p ? 'on' : '') . '">' . $label . '</a>';
+    };
 ?>
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EVOTE Exchange</title>
 <style>
-    body {
-        font-family: Arial, sans-serif;
-        background: #0f1115;
-        color: #e8eaf2;
-        margin: 20px;
-    }
-    a {
-        color: #6ab0ff;
-        text-decoration: none;
-    }
-    a:hover {
-        text-decoration: underline;
-    }
-    table {
-        border-collapse: collapse;
-        width: 100%;
-        margin: 12px 0;
-    }
-    th, td {
-        border: 1px solid #333;
-        padding: 6px 8px;
-        text-align: left;
-        vertical-align: top;
-    }
-    th {
-        background: #171a21;
-    }
-    input, select, button {
-        padding: 6px;
-        margin: 4px 0;
-        background: #111318;
-        color: #e8eaf2;
-        border: 1px solid #333;
-    }
-    button {
-        cursor: pointer;
-    }
-    .flash {
-        padding: 10px;
-        border-radius: 6px;
-        margin: 10px 0;
-    }
-    .success {
-        background: #143d14;
-    }
-    .error {
-        background: #4d1414;
-    }
-    nav {
-        margin-bottom: 18px;
-    }
-    nav a {
-        margin-right: 12px;
-    }
-    form.inline {
-        display: inline;
-    }
-    .small {
-        font-size: 12px;
-        color: #aaa;
-    }
+:root {
+    --bg: #0a0d16; --panel: #111727; --panel2: #151c2f; --line: #222b42; --ink: #e7ecf6; --mut: #8b97b4;
+    --accent: #22d3ee; --accent2: #6366f1; --up: #16c784; --down: #ea3943; --warn: #f59e0b;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink);
+    background: radial-gradient(1100px 500px at 85% -10%, rgba(99,102,241,.14), transparent),
+                radial-gradient(900px 500px at -10% 0%, rgba(34,211,238,.08), transparent), var(--bg);
+    min-height: 100vh;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    padding: 10px 20px; background: rgba(10,13,22,.88); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+.logo { font-weight: 800; letter-spacing: .14em; font-size: 15px; color: var(--ink); }
+.logo span { color: var(--accent); }
+.logo:hover { text-decoration: none; }
+nav.main { display: flex; gap: 4px; flex-wrap: wrap; }
+nav.main a { color: var(--mut); padding: 6px 12px; border-radius: 8px; font-weight: 600; }
+nav.main a:hover { color: var(--ink); background: var(--panel2); text-decoration: none; }
+nav.main a.on { color: var(--ink); background: var(--panel2); }
+.topbar .right { margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: 12.5px; color: var(--mut); background: var(--panel); }
+.chip b { color: var(--ink); }
+.wrap { max-width: 1320px; margin: 0 auto; padding: 18px 20px 60px; }
+h1 { font-size: 22px; margin: 6px 0 14px; letter-spacing: -.01em; }
+h2 { font-size: 15px; margin: 22px 0 10px; color: var(--mut); text-transform: uppercase; letter-spacing: .08em; }
+.card { background: linear-gradient(180deg, var(--panel2), var(--panel)); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+.card h3 { margin: 0 0 10px; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--mut); }
+.tablebox { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid var(--line); padding: 7px 8px; text-align: left; vertical-align: middle; }
+th { color: var(--mut); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; background: transparent; }
+tr:hover td { background: rgba(255,255,255,.015); }
+input, select, textarea, button { font: inherit; color: var(--ink); }
+input, select, textarea { width: 100%; max-width: 520px; padding: 9px 11px; margin: 4px 0; background: #070a12; border: 1px solid var(--line); border-radius: 9px; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+form.inline input, form.inline select { width: auto; }
+button { padding: 8px 14px; margin: 4px 0; border: 1px solid var(--line); background: #1a2340; border-radius: 9px; cursor: pointer; font-weight: 600; }
+button:hover { border-color: var(--accent); }
+button.buy { background: var(--up); border-color: var(--up); color: #04150d; }
+button.sell { background: var(--down); border-color: var(--down); color: #fff; }
+.flash { padding: 10px 14px; border-radius: 10px; margin: 0 0 14px; border: 1px solid; }
+.flash.success { background: rgba(22,199,132,.1); border-color: rgba(22,199,132,.4); }
+.flash.error { background: rgba(234,57,67,.1); border-color: rgba(234,57,67,.4); }
+form.inline { display: inline; }
+.small { font-size: 12.5px; color: var(--mut); }
+code { font-size: 12px; word-break: break-all; color: #c7d2fe; }
+.up { color: var(--up); } .down { color: var(--down); } .mut { color: var(--mut); }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.authbox { max-width: 420px; margin: 40px auto; }
+.authbox input { max-width: none; }
+.authbox button { width: 100%; background: linear-gradient(90deg, var(--accent2), var(--accent)); border: 0; color: #04101c; padding: 11px; }
+/* market */
+.mkt td.sym { font-weight: 700; }
+.mkt td.sym small { display: block; color: var(--mut); font-weight: 400; }
+.spark { width: 120px; height: 32px; display: block; }
+.btn-trade { display: inline-block; padding: 6px 14px; border-radius: 8px; background: #1a2340; border: 1px solid var(--line); color: var(--ink); font-weight: 600; }
+.btn-trade:hover { border-color: var(--accent); text-decoration: none; }
+/* trade page */
+.tickerbar { display: flex; gap: 22px; align-items: baseline; flex-wrap: wrap; margin-bottom: 14px; }
+.tickerbar .pair { font-size: 22px; font-weight: 800; }
+.tickerbar .pair small { color: var(--mut); font-weight: 600; }
+.tickerbar .last { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.tickerbar .stat { font-size: 12px; color: var(--mut); }
+.tickerbar .stat b { display: block; color: var(--ink); font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.tradegrid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; }
+.tradegrid2 { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+@media (max-width: 980px) { .tradegrid, .tradegrid2 { grid-template-columns: 1fr; } }
+.charthead { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.charthead button { padding: 4px 10px; margin: 0; font-size: 12px; background: transparent; }
+.charthead button.on { background: #1a2340; border-color: var(--accent); }
+.charthead .ohlc { margin-left: auto; font-size: 12px; color: var(--mut); font-variant-numeric: tabular-nums; }
+.chartbox { position: relative; height: 420px; }
+@media (max-width: 600px) { .chartbox { height: 300px; } }
+.chartbox canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.chartbox .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--mut); pointer-events: none; }
+.chartbox .empty[hidden], [hidden] { display: none !important; }   /* the hidden attribute must win over display:flex */
+.book { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.book .row { position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 2px 6px; cursor: pointer; }
+.book .row:hover { background: rgba(255,255,255,.04); }
+.book .row span { position: relative; z-index: 1; text-align: right; } .book .row span:first-child { text-align: left; }
+.book .row i { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }
+.book .ask i { background: rgba(234,57,67,.14); } .book .bid i { background: rgba(22,199,132,.14); }
+.book .ask span:first-child { color: var(--down); } .book .bid span:first-child { color: var(--up); }
+.book .hdr { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 2px 6px; color: var(--mut); font-size: 11px; text-transform: uppercase; }
+.book .hdr span { text-align: right; } .book .hdr span:first-child { text-align: left; }
+.book .mid { padding: 8px 6px; font-size: 16px; font-weight: 700; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin: 4px 0; }
+.book .mid small { font-size: 11.5px; color: var(--mut); font-weight: 400; margin-left: 6px; }
+.sidetabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+.sidetabs button { margin: 0; }
+.sidetabs button.on.b { background: var(--up); border-color: var(--up); color: #04150d; }
+.sidetabs button.on.s { background: var(--down); border-color: var(--down); color: #fff; }
+.orderform label { display: block; font-size: 11.5px; color: var(--mut); text-transform: uppercase; letter-spacing: .06em; margin-top: 8px; }
+.orderform input { max-width: none; }
+.pcts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 6px; }
+.pcts button { margin: 0; padding: 5px 0; font-size: 12px; background: transparent; }
+.orderform .total { margin-top: 8px; font-size: 13px; color: var(--mut); }
+.orderform .total b { color: var(--ink); }
+.orderform button.submit { width: 100%; margin-top: 10px; padding: 11px; }
+.trades { font-size: 12.5px; font-variant-numeric: tabular-nums; max-height: 360px; overflow-y: auto; }
+.trades .row { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 2px 6px; }
+.trades .row span:not(:first-child) { text-align: right; }
+.trades .buy span:first-child { color: var(--up); } .trades .sell span:first-child { color: var(--down); }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+.badge.buy { background: rgba(22,199,132,.15); color: var(--up); } .badge.sell { background: rgba(234,57,67,.15); color: var(--down); }
 </style>
 </head>
 <body>
-<nav>
-    <a href="?page=market">Market</a>
-
-    <?php if ($user): ?>
-        <a href="?page=dashboard">Dashboard</a>
-    <?php endif; ?>
-
-    <?php if ($user && (int)$user['is_admin']): ?>
-        <a href="?page=admin">Admin</a>
-    <?php endif; ?>
-
-    <?php if (!$user): ?>
-        <a href="?page=login">Login</a>
-        <a href="?page=register">Register</a>
-    <?php else: ?>
-        <form method="post" action="?page=market" class="inline">
-            <input type="hidden" name="action" value="logout">
-            <?= csrfField() ?>
-            <button>Logout (<?= h($user['email']) ?>)</button>
-        </form>
-    <?php endif; ?>
-</nav>
+<header class="topbar">
+    <a class="logo" href="?page=market">EVOTE <span>EXCHANGE</span></a>
+    <nav class="main">
+        <?= $nav('market', 'Markets') ?>
+        <?php if ($user): ?><?= $nav('dashboard', 'Wallet') ?><?php endif; ?>
+        <?php if ($user && (int)$user['is_admin']): ?><?= $nav('admin', 'Admin') ?><?php endif; ?>
+    </nav>
+    <div class="right">
+        <?php if (!$user): ?>
+            <?= $nav('login', 'Log in') ?> <a href="?page=register" class="btn-trade">Register</a>
+        <?php else: ?>
+            <span class="chip"><b><?= evoteFmt($evoteAvail) ?></b> EVOTE</span>
+            <span class="chip"><?= h($user['email']) ?></span>
+            <form method="post" action="?page=market" class="inline">
+                <input type="hidden" name="action" value="logout">
+                <?= csrfField() ?>
+                <button>Log out</button>
+            </form>
+        <?php endif; ?>
+    </div>
+</header>
+<main class="wrap">
 <?php
 }
 
 function renderFooter(): void
 {
-    echo '</body></html>';
+    echo '</main></body></html>';
 }
 
 function renderLogin(): void
 {
 ?>
-<h1>Login</h1>
-
+<div class="authbox card">
+<h1>Log in</h1>
 <form method="post" action="?page=login">
     <input type="hidden" name="action" value="login">
     <?= csrfField() ?>
-
     <div><input type="email" name="email" placeholder="Email" required></div>
     <div><input type="password" name="password" placeholder="Password" required></div>
-    <div><button>Login</button></div>
+    <div><button>Log in</button></div>
 </form>
-
-<p><a href="?page=register">Register</a></p>
+<p class="small">No account yet? <a href="?page=register">Register</a></p>
+</div>
 <?php
 }
 
 function renderRegister(): void
 {
 ?>
-<h1>Register</h1>
-
+<div class="authbox card">
+<h1>Create account</h1>
 <form method="post" action="?page=register">
     <input type="hidden" name="action" value="register">
     <?= csrfField() ?>
-
     <div><input type="email" name="email" placeholder="Email" required></div>
     <div><input type="password" name="password" placeholder="Password, min 8 chars" required></div>
     <div><button>Register</button></div>
 </form>
-
-<p><a href="?page=login">Login</a></p>
+<p class="small">Already have one? <a href="?page=login">Log in</a></p>
+</div>
 <?php
 }
 
 function renderMarket(PDO $pdo, ?array $user): void
 {
-    $coins = fetch_all($pdo, "SELECT * FROM coins ORDER BY created_at DESC, id DESC");
+    $coins = fetch_all($pdo, "SELECT * FROM coins ORDER BY (status = 'active') DESC, id ASC");
 ?>
-<h1>Market</h1>
-
+<h1>Markets</h1>
 <?php if (!$coins): ?>
-    <p>No coins listed yet. Admin can create coins in the admin panel.</p>
+    <div class="card"><p class="mut">No coins listed yet. The admin can list coins in the admin panel.</p></div>
 <?php else: ?>
-    <table>
-        <tr>
-            <th>ID</th>
-            <th>Symbol</th>
-            <th>Name</th>
-            <th>Status</th>
-            <th>Last Price</th>
-            <th>Initial Price</th>
-            <th>Bot</th>
-            <th>Trade</th>
-        </tr>
-
-        <?php foreach ($coins as $coin): ?>
+    <div class="card tablebox">
+    <table class="mkt">
+        <tr><th>Market</th><th>Last price</th><th>24h change</th><th>24h high / low</th><th>24h volume</th><th>Last 24h</th><th></th></tr>
+        <?php foreach ($coins as $coin):
+            $t = coinTicker($pdo, $coin);
+            $closes = array_column(coinCandles($pdo, $coin, 3600, 24)['candles'], 4);
+            $upDay = $t['change_pct'] >= 0; ?>
             <tr>
-                <td><?= (int)$coin['id'] ?></td>
-                <td><?= h($coin['symbol']) ?></td>
-                <td><?= h($coin['name']) ?></td>
-                <td><?= h($coin['status']) ?></td>
-                <td><?= $coin['last_price'] === null ? 'N/A' : num($coin['last_price']) ?></td>
-                <td><?= num($coin['initial_price']) ?></td>
-                <td><?= (int)$coin['bot_enabled'] ? 'ON' : 'OFF' ?></td>
-                <td><a href="?page=trade&coin=<?= (int)$coin['id'] ?>">Trade</a></td>
+                <td class="sym"><?= h($coin['symbol']) ?> <span class="mut">/ <?= QUOTE_ASSET ?></span><small><?= h($coin['name']) ?><?= $coin['status'] !== 'active' ? ' · inactive' : '' ?></small></td>
+                <td class="mono"><?= fnum($t['last']) ?></td>
+                <td class="<?= $upDay ? 'up' : 'down' ?>"><?= ($upDay ? '+' : '') . number_format($t['change_pct'], 2) ?>%</td>
+                <td class="mono mut"><?= fnum($t['high']) ?> / <?= fnum($t['low']) ?></td>
+                <td class="mono"><?= fnum($t['volume'], 2) ?> <span class="mut"><?= h($coin['symbol']) ?></span><br><span class="mut small"><?= fnum($t['quote_volume'], 3) ?> EVOTE</span></td>
+                <td><?= sparkline($closes, $upDay) ?></td>
+                <td><a class="btn-trade" href="?page=trade&coin=<?= (int)$coin['id'] ?>">Trade</a></td>
             </tr>
         <?php endforeach; ?>
     </table>
+    </div>
 <?php endif; ?>
 <?php
 }
@@ -1505,158 +1839,99 @@ function renderMarket(PDO $pdo, ?array $user): void
 function renderTrade(PDO $pdo, ?array $user): void
 {
     $coinId = (int)($_GET['coin'] ?? 0);
-
     $coin = fetch_one($pdo, "SELECT * FROM coins WHERE id = ?", [$coinId]);
 
     if (!$coin) {
-        echo '<p>Coin not found.</p>';
+        echo '<div class="card"><p>Coin not found.</p></div>';
         return;
     }
 
-    $lastPrice = $coin['last_price'] === null ? 'N/A' : num($coin['last_price']);
-
-    echo '<h1>' . h($coin['symbol']) . ' / ' . QUOTE_ASSET . '</h1>';
-    echo '<p>';
-    echo 'Name: ' . h($coin['name']) . ' | ';
-    echo 'Status: ' . h($coin['status']) . ' | ';
-    echo 'Last Price: ' . h($lastPrice) . ' | ';
-    echo 'Bot: ' . ((int)$coin['bot_enabled'] ? 'ON' : 'OFF');
-    echo '</p>';
-
-    if ($coin['status'] !== 'active') {
-        echo '<p><strong>This coin is inactive. Trading is disabled.</strong></p>';
-    }
-
-    $asks = fetch_all(
-        $pdo,
-        "SELECT price, SUM(amount - filled) AS remaining
-         FROM orders
-         WHERE coin_id = ? AND side = 'sell' AND status IN ('open','partial')
-         GROUP BY price
-         HAVING SUM(amount - filled) > 0
-         ORDER BY price ASC
-         LIMIT 20",
-        [$coinId]
-    );
-
-    $bids = fetch_all(
-        $pdo,
-        "SELECT price, SUM(amount - filled) AS remaining
-         FROM orders
-         WHERE coin_id = ? AND side = 'buy' AND status IN ('open','partial')
-         GROUP BY price
-         HAVING SUM(amount - filled) > 0
-         ORDER BY price DESC
-         LIMIT 20",
-        [$coinId]
-    );
-
-    $trades = fetch_all(
-        $pdo,
-        "SELECT * FROM trades WHERE coin_id = ? ORDER BY id DESC LIMIT 20",
-        [$coinId]
-    );
-
-    echo '<table><tr><th>Asks</th><th>Bids</th></tr><tr><td>';
-
-    echo '<table><tr><th>Price</th><th>Amount</th></tr>';
-    if (!$asks) {
-        echo '<tr><td colspan="2">No asks</td></tr>';
-    } else {
-        foreach ($asks as $ask) {
-            echo '<tr><td>' . num($ask['price']) . '</td><td>' . num($ask['remaining']) . '</td></tr>';
-        }
-    }
-    echo '</table>';
-
-    echo '</td><td>';
-
-    echo '<table><tr><th>Price</th><th>Amount</th></tr>';
-    if (!$bids) {
-        echo '<tr><td colspan="2">No bids</td></tr>';
-    } else {
-        foreach ($bids as $bid) {
-            echo '<tr><td>' . num($bid['price']) . '</td><td>' . num($bid['remaining']) . '</td></tr>';
-        }
-    }
-    echo '</table>';
-
-    echo '</td></tr></table>';
-
+    $t = coinTicker($pdo, $coin);
+    $upDay = $t['change_pct'] >= 0;
+    $quoteBal = $baseBal = ['available' => 0, 'reserved' => 0];
     if ($user) {
-        $quoteBal = fetch_one(
-            $pdo,
-            "SELECT available, reserved FROM balances WHERE user_id = ? AND asset = ?",
-            [(int)$user['id'], QUOTE_ASSET]
-        );
+        $quoteBal = fetch_one($pdo, "SELECT available, reserved FROM balances WHERE user_id = ? AND asset = ?", [(int)$user['id'], QUOTE_ASSET]) ?: $quoteBal;
+        $baseBal = fetch_one($pdo, "SELECT available, reserved FROM balances WHERE user_id = ? AND asset = ?", [(int)$user['id'], $coin['symbol']]) ?: $baseBal;
+    }
+?>
+<div class="tickerbar">
+    <div class="pair"><?= h($coin['symbol']) ?> <small>/ <?= QUOTE_ASSET ?></small></div>
+    <div class="last <?= $upDay ? 'up' : 'down' ?>" id="tkLast"><?= fnum($t['last']) ?></div>
+    <div class="stat">24h change<b id="tkChg" class="<?= $upDay ? 'up' : 'down' ?>"><?= ($upDay ? '+' : '') . number_format($t['change_pct'], 2) ?>%</b></div>
+    <div class="stat">24h high<b id="tkHi"><?= fnum($t['high']) ?></b></div>
+    <div class="stat">24h low<b id="tkLo"><?= fnum($t['low']) ?></b></div>
+    <div class="stat">24h volume<b id="tkVol"><?= fnum($t['volume'], 2) ?> <?= h($coin['symbol']) ?></b></div>
+    <div class="stat"><?= h($coin['name']) ?><b><?= $coin['status'] === 'active' ? 'Trading' : 'Inactive' ?><?= (int)$coin['bot_enabled'] ? ' · market maker on' : '' ?></b></div>
+</div>
+<?php if ($coin['status'] !== 'active'): ?><div class="flash error">This coin is inactive. Trading is disabled.</div><?php endif; ?>
 
-        $baseBal = fetch_one(
-            $pdo,
-            "SELECT available, reserved FROM balances WHERE user_id = ? AND asset = ?",
-            [(int)$user['id'], $coin['symbol']]
-        );
+<div class="tradegrid">
+    <div class="card">
+        <div class="charthead" id="tfBtns">
+            <?php foreach ([60 => '1m', 300 => '5m', 900 => '15m', 3600 => '1h', 14400 => '4h', 86400 => '1d'] as $sec => $lbl): ?>
+                <button type="button" data-tf="<?= $sec ?>" class="<?= $sec === 300 ? 'on' : '' ?>"><?= $lbl ?></button>
+            <?php endforeach; ?>
+            <span class="ohlc" id="ohlc"></span>
+        </div>
+        <div class="chartbox"><canvas id="chart"></canvas><div class="empty" id="chartEmpty" hidden>No trades yet - the chart fills in as people trade.</div></div>
+    </div>
+    <div class="card">
+        <h3>Order book</h3>
+        <div class="book">
+            <div class="hdr"><span>Price</span><span>Amount</span><span>Total</span></div>
+            <div id="asks"></div>
+            <div class="mid" id="bookMid"><?= fnum($t['last']) ?><small id="spread"></small></div>
+            <div id="bids"></div>
+        </div>
+    </div>
+</div>
 
-        $quoteAvailable = $quoteBal ? $quoteBal['available'] : 0;
-        $quoteReserved = $quoteBal ? $quoteBal['reserved'] : 0;
-
-        $baseAvailable = $baseBal ? $baseBal['available'] : 0;
-        $baseReserved = $baseBal ? $baseBal['reserved'] : 0;
-
-        echo '<h2>Balances</h2>';
-        echo '<p>';
-        echo h(QUOTE_ASSET) . ' available: ' . num($quoteAvailable) . ' | reserved: ' . num($quoteReserved) . '<br>';
-        echo h($coin['symbol']) . ' available: ' . num($baseAvailable) . ' | reserved: ' . num($baseReserved);
-        echo '</p>';
-
-        echo '<h2>Place Limit Order</h2>';
-        ?>
-        <form method="post" action="?page=trade&coin=<?= (int)$coin['id'] ?>">
+<div class="tradegrid2">
+    <div class="card orderform">
+        <h3>Place order</h3>
+        <?php if ($user): ?>
+        <div class="sidetabs"><button type="button" class="b on" data-side="buy">Buy</button><button type="button" class="s" data-side="sell">Sell</button></div>
+        <form method="post" action="?page=trade&coin=<?= (int)$coin['id'] ?>" id="orderForm">
             <input type="hidden" name="action" value="place_order">
             <input type="hidden" name="coin_id" value="<?= (int)$coin['id'] ?>">
+            <input type="hidden" name="side" id="sideInput" value="buy">
             <?= csrfField() ?>
-
-            <select name="side">
-                <option value="buy">Buy</option>
-                <option value="sell">Sell</option>
-            </select>
-
-            <input type="number" name="amount" step="any" min="0" placeholder="Amount" required>
-            <input type="number" name="price" step="any" min="0" placeholder="Price" required>
-
-            <button>Place Order</button>
+            <label>Price (EVOTE per <?= h($coin['symbol']) ?>)</label>
+            <input type="number" name="price" id="priceIn" step="any" min="0" value="<?= h(fnum($t['last'])) ?>" required>
+            <label>Amount (<?= h($coin['symbol']) ?>)</label>
+            <input type="number" name="amount" id="amountIn" step="any" min="0" placeholder="0" required>
+            <div class="pcts"><button type="button" data-pct="25">25%</button><button type="button" data-pct="50">50%</button><button type="button" data-pct="75">75%</button><button type="button" data-pct="100">Max</button></div>
+            <div class="total">Total: <b id="totalOut">0</b> EVOTE</div>
+            <div class="total small">Available: <b id="availOut"></b></div>
+            <button class="submit buy" id="submitBtn">Buy <?= h($coin['symbol']) ?></button>
         </form>
-        <?php
+        <p class="small">Limit order: it fills against the book at your price or better; the rest waits in the book until filled or cancelled. Click a price in the book to use it.</p>
+        <?php else: ?>
+            <p><a href="?page=login">Log in</a> or <a href="?page=register">register</a> to trade.</p>
+        <?php endif; ?>
+    </div>
+    <div class="card">
+        <h3>Recent trades</h3>
+        <div class="trades"><div class="hdr book"><div class="hdr"><span>Price</span><span>Amount</span><span>Time</span></div></div><div id="tradeList"></div></div>
+    </div>
+</div>
 
-        $myOrders = fetch_all(
-            $pdo,
-            "SELECT o.*, c.symbol
-             FROM orders o
-             JOIN coins c ON c.id = o.coin_id
-             WHERE o.user_id = ? AND o.status IN ('open','partial')
-             ORDER BY o.id DESC
-             LIMIT 50",
-            [(int)$user['id']]
-        );
-
-        echo '<h2>My Open Orders</h2>';
-
-        if (!$myOrders) {
-            echo '<p>No open orders.</p>';
-        } else {
-            echo '<table>';
-            echo '<tr><th>ID</th><th>Coin</th><th>Side</th><th>Amount</th><th>Filled</th><th>Price</th><th>Status</th><th></th></tr>';
-
-            foreach ($myOrders as $order) {
-                echo '<tr>';
-                echo '<td>' . (int)$order['id'] . '</td>';
-                echo '<td>' . h($order['symbol']) . '</td>';
-                echo '<td>' . h($order['side']) . '</td>';
-                echo '<td>' . num($order['amount']) . '</td>';
-                echo '<td>' . num($order['filled']) . '</td>';
-                echo '<td>' . num($order['price']) . '</td>';
-                echo '<td>' . h($order['status']) . '</td>';
-                echo '<td>';
-                ?>
+<?php if ($user):
+    $myOrders = fetch_all($pdo, "SELECT * FROM orders WHERE user_id = ? AND coin_id = ? AND status IN ('open','partial') ORDER BY id DESC LIMIT 50", [(int)$user['id'], $coinId]); ?>
+<div class="card" style="margin-top:14px">
+    <h3>My open orders</h3>
+    <?php if (!$myOrders): ?><p class="small">No open orders in this market.</p><?php else: ?>
+    <div class="tablebox"><table>
+        <tr><th>ID</th><th>Side</th><th>Price</th><th>Amount</th><th>Filled</th><th>Status</th><th></th></tr>
+        <?php foreach ($myOrders as $order): ?>
+        <tr>
+            <td class="mut">#<?= (int)$order['id'] ?></td>
+            <td><span class="badge <?= h($order['side']) ?>"><?= h($order['side']) ?></span></td>
+            <td class="mono"><?= fnum($order['price']) ?></td>
+            <td class="mono"><?= fnum($order['amount']) ?></td>
+            <td class="mono"><?= fnum($order['filled']) ?></td>
+            <td><?= h($order['status']) ?></td>
+            <td>
                 <form method="post" action="?page=trade&coin=<?= (int)$coin['id'] ?>" class="inline">
                     <input type="hidden" name="action" value="cancel_order">
                     <input type="hidden" name="order_id" value="<?= (int)$order['id'] ?>">
@@ -1664,36 +1939,141 @@ function renderTrade(PDO $pdo, ?array $user): void
                     <?= csrfField() ?>
                     <button>Cancel</button>
                 </form>
-                <?php
-                echo '</td>';
-                echo '</tr>';
-            }
+            </td>
+        </tr>
+        <?php endforeach; ?>
+    </table></div>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
 
-            echo '</table>';
-        }
-    } else {
-        echo '<p><a href="?page=login">Login</a> or <a href="?page=register">register</a> to trade.</p>';
+<script>
+(() => {
+const COIN = <?= (int)$coin['id'] ?>, SYM = <?= json_encode($coin['symbol']) ?>;
+const BAL = { buy: <?= json_encode((float)$quoteBal['available']) ?>, sell: <?= json_encode((float)$baseBal['available']) ?> };
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 8) => { if (!isFinite(v)) return '-'; let s = Number(v).toFixed(d); if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, ''); return s; };
+let TF = 300, DATA = null, HOVER = -1;
+
+/* ---------------- candlestick chart (canvas, no libraries) ---------------- */
+const cv = $('chart'), ctx = cv.getContext('2d');
+function draw() {
+    const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+    if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    if (!DATA) return;
+    const C = DATA.candles, n = C.length; if (!n) return;
+    $('chartEmpty').hidden = DATA.has_trades;
+    const padR = 66, padB = 22, volH = Math.round((H - padB) * 0.2), priceH = H - padB - volH - 6, plotW = W - padR;
+    let hi = -Infinity, lo = Infinity, vmax = 0;
+    for (const c of C) { hi = Math.max(hi, c[2]); lo = Math.min(lo, c[3]); vmax = Math.max(vmax, c[5]); }
+    if (hi === lo) { hi *= 1.01; lo *= 0.99; if (hi === lo) { hi = 1; lo = 0; } }
+    const pad = (hi - lo) * 0.08; hi += pad; lo -= pad;
+    const y = p => 6 + (hi - p) / (hi - lo) * (priceH - 6);
+    const step = plotW / n, bw = Math.max(1, Math.min(14, step * 0.7));
+    const grid = css('--line'), mut = css('--mut'), up = css('--up'), down = css('--down');
+    ctx.font = '11px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+    // grid + price labels
+    for (let i = 0; i <= 5; i++) {
+        const p = lo + (hi - lo) * i / 5, yy = Math.round(y(p)) + .5;
+        ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(plotW, yy); ctx.stroke();
+        ctx.fillStyle = mut; ctx.textAlign = 'left'; ctx.fillText(fmt(p, 6), plotW + 6, yy);
     }
-
-    echo '<h2>Recent Trades</h2>';
-
-    if (!$trades) {
-        echo '<p>No trades yet.</p>';
-    } else {
-        echo '<table><tr><th>ID</th><th>Amount</th><th>Price</th><th>Bot</th><th>Time</th></tr>';
-
-        foreach ($trades as $trade) {
-            echo '<tr>';
-            echo '<td>' . (int)$trade['id'] . '</td>';
-            echo '<td>' . num($trade['amount']) . '</td>';
-            echo '<td>' . num($trade['price']) . '</td>';
-            echo '<td>' . ((int)$trade['is_bot'] ? 'YES' : 'NO') . '</td>';
-            echo '<td>' . h($trade['created_at']) . '</td>';
-            echo '</tr>';
-        }
-
-        echo '</table>';
+    // time labels
+    ctx.textAlign = 'center';
+    const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 90))));
+    for (let i = 0; i < n; i += every) {
+        const d = new Date(C[i][0] * 1000), x = i * step + step / 2;
+        const lbl = TF >= 86400 ? d.toLocaleDateString([], { month: 'short', day: 'numeric' }) : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        ctx.fillStyle = mut; ctx.fillText(lbl, x, H - padB / 2);
     }
+    // candles + volume
+    for (let i = 0; i < n; i++) {
+        const [, o, h, l, c, v] = C[i], x = i * step + step / 2, col = c >= o ? up : down;
+        ctx.strokeStyle = col; ctx.fillStyle = col;
+        ctx.beginPath(); ctx.moveTo(Math.round(x) + .5, y(h)); ctx.lineTo(Math.round(x) + .5, y(l)); ctx.stroke();
+        const top = y(Math.max(o, c)), bh = Math.max(1, Math.abs(y(o) - y(c)));
+        ctx.fillRect(Math.round(x - bw / 2), top, Math.round(bw), bh);
+        if (vmax > 0 && v > 0) {
+            const vh = v / vmax * volH; ctx.globalAlpha = .35;
+            ctx.fillRect(Math.round(x - bw / 2), H - padB - vh, Math.round(bw), vh); ctx.globalAlpha = 1;
+        }
+    }
+    // last price line
+    const last = C[n - 1][4], ly = Math.round(y(last)) + .5, lcol = last >= C[n - 1][1] ? up : down;
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = lcol; ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(plotW, ly); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = lcol; ctx.fillRect(plotW + 1, ly - 9, padR - 2, 18);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.fillText(fmt(last, 6), plotW + 6, ly);
+    // crosshair + candle info
+    const k = HOVER >= 0 && HOVER < n ? HOVER : n - 1;
+    if (HOVER >= 0 && HOVER < n) {
+        const x = Math.round(k * step + step / 2) + .5;
+        ctx.strokeStyle = mut; ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H - padB); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+    const c = C[k], d = new Date(c[0] * 1000);
+    $('ohlc').innerHTML = `${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} &nbsp;O <b>${fmt(c[1], 6)}</b> H <b>${fmt(c[2], 6)}</b> L <b>${fmt(c[3], 6)}</b> C <b class="${c[4] >= c[1] ? 'up' : 'down'}">${fmt(c[4], 6)}</b> V <b>${fmt(c[5], 2)}</b>`;
+}
+cv.addEventListener('mousemove', e => { if (!DATA) return; const r = cv.getBoundingClientRect(); HOVER = Math.floor((e.clientX - r.left) / ((r.width - 66) / DATA.candles.length)); draw(); });
+cv.addEventListener('mouseleave', () => { HOVER = -1; draw(); });
+window.addEventListener('resize', draw);
+
+/* ---------------- order book / trades / ticker ---------------- */
+function bookRows(rows, cls, reverse) {
+    let cum = 0; const out = rows.map(r => { cum += r[1]; return [r[0], r[1], cum]; });
+    const max = out.length ? out[out.length - 1][2] : 1;
+    const html = out.map(r => `<div class="row ${cls}" data-price="${r[0]}"><i style="width:${(r[2] / max * 100).toFixed(1)}%"></i><span>${fmt(r[0])}</span><span>${fmt(r[1], 4)}</span><span>${fmt(r[2], 4)}</span></div>`);
+    return (reverse ? html.reverse() : html).join('') || `<div class="row mut"><span>no ${cls === 'ask' ? 'asks' : 'bids'}</span></div>`;
+}
+function render(d) {
+    DATA = d; draw();
+    const t = d.ticker, upDay = t.change_pct >= 0;
+    $('tkLast').textContent = fmt(t.last); $('tkLast').className = 'last ' + (upDay ? 'up' : 'down');
+    $('tkChg').textContent = (upDay ? '+' : '') + t.change_pct.toFixed(2) + '%'; $('tkChg').className = upDay ? 'up' : 'down';
+    $('tkHi').textContent = fmt(t.high); $('tkLo').textContent = fmt(t.low); $('tkVol').textContent = fmt(t.volume, 2) + ' ' + SYM;
+    $('asks').innerHTML = bookRows(d.book.asks, 'ask', true); $('bids').innerHTML = bookRows(d.book.bids, 'bid', false);
+    const a = d.book.asks[0], b = d.book.bids[0];
+    $('bookMid').firstChild.textContent = fmt(t.last);
+    $('spread').textContent = a && b ? 'spread ' + fmt(a[0] - b[0]) + ' (' + ((a[0] - b[0]) / a[0] * 100).toFixed(2) + '%)' : '';
+    $('tradeList').innerHTML = d.trades.map(x => `<div class="row ${x.side}"><span>${fmt(x.price)}</span><span>${fmt(x.amount, 4)}</span><span class="mut">${new Date(x.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span></div>`).join('') || '<div class="row mut"><span>no trades yet</span></div>';
+    document.querySelectorAll('.book .row[data-price]').forEach(r => r.onclick = () => { const p = $('priceIn'); if (p) { p.value = fmt(+r.dataset.price); total(); } });
+}
+async function load() {
+    try {
+        const r = await fetch('?page=api&fn=coin&coin=' + COIN + '&tf=' + TF, { cache: 'no-store' });
+        const d = await r.json(); if (d.ok) render(d);
+    } catch (e) { /* next poll retries */ }
+}
+document.querySelectorAll('#tfBtns [data-tf]').forEach(b => b.onclick = () => {
+    TF = +b.dataset.tf; document.querySelectorAll('#tfBtns [data-tf]').forEach(x => x.classList.toggle('on', x === b)); HOVER = -1; load();
+});
+
+/* ---------------- order form ---------------- */
+let SIDE = 'buy';
+function total() {
+    const p = parseFloat(($('priceIn') || {}).value) || 0, a = parseFloat(($('amountIn') || {}).value) || 0;
+    if ($('totalOut')) $('totalOut').textContent = fmt(p * a, 6);
+}
+function setSide(s) {
+    SIDE = s; $('sideInput').value = s;
+    document.querySelectorAll('.sidetabs button').forEach(b => b.classList.toggle('on', b.dataset.side === s));
+    const btn = $('submitBtn'); btn.className = 'submit ' + s; btn.textContent = (s === 'buy' ? 'Buy ' : 'Sell ') + SYM;
+    $('availOut').textContent = s === 'buy' ? fmt(BAL.buy, 6) + ' EVOTE' : fmt(BAL.sell, 4) + ' ' + SYM;
+}
+if ($('orderForm')) {
+    document.querySelectorAll('.sidetabs button').forEach(b => b.onclick = () => setSide(b.dataset.side));
+    document.querySelectorAll('.pcts [data-pct]').forEach(b => b.onclick = () => {
+        const pct = +b.dataset.pct / 100, p = parseFloat($('priceIn').value) || 0;
+        const amt = SIDE === 'buy' ? (p > 0 ? BAL.buy * pct / p : 0) : BAL.sell * pct;
+        $('amountIn').value = Math.floor(amt * 1e8) / 1e8; total();
+    });
+    $('priceIn').oninput = total; $('amountIn').oninput = total;
+    setSide('buy');
+}
+load(); setInterval(load, 5000);
+})();
+</script>
+<?php
 }
 
 function renderDashboard(PDO $pdo, array $user): void
@@ -1742,6 +2122,36 @@ function renderDashboard(PDO $pdo, array $user): void
         <div><input type="text" name="to" placeholder="your key id, or an E2... address" value="<?= h($user['evote_addr'] ?? '') ?>" style="width:100%" required></div>
         <div><input type="number" name="weight" min="1" step="1" placeholder="whole EVOTE" required></div>
         <button>Withdraw</button>
+    </form>
+    <?php
+
+    $keys = fetch_all($pdo, "SELECT * FROM api_keys WHERE user_id = ? AND revoked = 0 ORDER BY id DESC", [(int)$user['id']]);
+    $newKey = $_SESSION['new_api_key'] ?? null;
+    unset($_SESSION['new_api_key']);
+    ?>
+    <h2>API keys (for bots and apps)</h2>
+    <?php if ($newKey): ?>
+        <div class="flash success">Your new API key - copy it now, it is shown only once:<br><code id="newApiKey" style="font-size:14px"><?= h($newKey) ?></code></div>
+    <?php endif; ?>
+    <p class="small">Bots use a key with <code>Authorization: Bearer KEY</code>. "Read" keys see balances, orders and trades; "trade" keys can also place and cancel orders. Withdrawals are never possible with a key. Anyone with a trade key can trade your balance - keep it secret, revoke it if it leaks.</p>
+    <?php if ($keys): ?>
+    <div class="tablebox"><table>
+        <tr><th>Label</th><th>Key id</th><th>Permission</th><th>Created</th><th>Last used</th><th></th></tr>
+        <?php foreach ($keys as $k): ?>
+        <tr>
+            <td><?= h($k['label'] ?: '-') ?></td><td class="mono"><?= h($k['key_id']) ?></td><td><?= h($k['perms']) ?></td>
+            <td class="mut"><?= gmdate('Y-m-d H:i', (int)$k['created_at']) ?> UTC</td><td class="mut"><?= (int)$k['last_used'] ? gmdate('Y-m-d H:i', (int)$k['last_used']) . ' UTC' : 'never' ?></td>
+            <td><form method="post" action="?page=dashboard" class="inline"><input type="hidden" name="action" value="api_key_revoke"><input type="hidden" name="key_id" value="<?= h($k['key_id']) ?>"><?= csrfField() ?><button>Revoke</button></form></td>
+        </tr>
+        <?php endforeach; ?>
+    </table></div>
+    <?php endif; ?>
+    <form method="post" action="?page=dashboard" class="inline">
+        <input type="hidden" name="action" value="api_key_create">
+        <?= csrfField() ?>
+        <input type="text" name="label" placeholder="label, e.g. my bot" maxlength="40" style="max-width:220px">
+        <select name="perms" style="max-width:160px"><option value="read">read only</option><option value="trade">read + trade</option></select>
+        <button>Create API key</button>
     </form>
     <?php
 
@@ -2067,6 +2477,13 @@ function renderAdmin(PDO $pdo, array $user): void
 
 $isCli = PHP_SAPI === 'cli';
 
+if (!$isCli && ($_GET['page'] ?? '') === 'api') {
+    // API: stateless (no session, no CSRF - authenticated per request with an API key, never a cookie)
+    $pdo = initDb();
+    ensureSeed($pdo);
+    handleApi($pdo);
+}
+
 if (!$isCli) {
     // session cookie: not readable by scripts, not sent on cross-site requests, HTTPS-only when on HTTPS
     session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off']);
@@ -2088,6 +2505,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $user = currentUser($pdo);
 $page = $_GET['page'] ?? 'market';
+
 
 if (!hasAdmin($pdo) && !in_array($page, ['setup'], true) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
     redirect('setup');               // fresh install: create the admin account first

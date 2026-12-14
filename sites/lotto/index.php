@@ -1,456 +1,246 @@
 <?php
+declare(strict_types=1);
 /**
- * Single-file Lottery Site — FIXED
- * php -S localhost:8000 lottery.php
- * php lottery.php set-admin mypassword
+ * LUCKY DRAW LOTTERY — for EVOTE coins (real) + optional practice chips
+ *
+ *   Tickets go into a pot (minus the house fee). When the countdown ends, 3 tickets win
+ *   50 / 30 / 20 % of the pot. Prize shares that can't be awarded (fewer than 3 tickets) and
+ *   rounding leftovers roll over into the next pot. Real and practice chips have separate pots.
+ *
+ *   Provably fair draws: each round's server seed is fixed (and its SHA-256 shown) when the round
+ *   opens. Winners are drawn with HMAC-SHA256(seed, "<tickets hash>:<draw id>:<block>") where the
+ *   tickets hash covers every ticket and the random value each buyer's browser added. After the
+ *   draw the seed and the ticket list are published, and anyone can re-check the winners.
+ *
+ *   Draws run automatically: the first visit after the countdown ends runs it (or a cron job:
+ *   php index.php draw). Admin page: ?admin (wallet, bankroll, settings, pause).
+ *   Needs evote-games.php in the same folder (the shared EVOTE wallet layer).
  */
 
-// ============================================================================
-// CONFIG
-// ============================================================================
-define('DB_FILE', __DIR__ . '/lottery.db');
-define('TICKET_PRICE', 100);
-define('HOUSE_FEE', 0.10);
-define('PAYOUT_1ST', 0.50);
-define('PAYOUT_2ND', 0.30);
-define('PAYOUT_3RD', 0.20);
-define('TOKEN_COOKIE', 'lottery_token');
-define('ADMIN_COOKIE', 'lottery_admin');
-define('CLAIM_COOKIE', 'last_claim');
-define('FREE_CREDITS', 500);
-define('CLAIM_COOLDOWN', 300);
-define('DRAW_DURATION', 3600);
+/* ---------------- EVOTE settings ---------------- */
+const EG_GAME              = 'lotto';
+const EG_TITLE             = 'Lucky Draw Lottery';
+const EVOTE_URL            = 'http://127.0.0.1/evote/index.php';   // server-side URL of the EVOTE index.php
+const EG_DATA_DIR          = __DIR__ . '/lotto-data';              // best: a folder outside the web root
+const EG_CHIP_M            = 100;     // milli-weight per chip: 100 = 1 chip is 0.1 EVOTE weight
+const EG_PRACTICE          = true;    // practice chips (free faucet, play money, never cashable): true / false
+const EG_PRACTICE_START    = 100;     // practice chips a new player starts with (10 tickets)
+const EG_PRACTICE_CLAIM    = 50;      // practice chips per faucet claim
+const EG_PRACTICE_COOLDOWN = 300;     // seconds between faucet claims
+const EG_RETURN_IDLE_DAYS  = 30;      // real balances idle this many days go back to the player's deposit address (0 = off; cron: php index.php return-idle)
 
-// ============================================================================
-// DATABASE
-// ============================================================================
-function getDB() {
-    static $db = null;
-    if ($db) return $db;
-    $db = new PDO('sqlite:' . DB_FILE);
-    $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
-    $db->exec("PRAGMA journal_mode=WAL");
-    initDB($db);
+/* ---------------- lottery settings ---------------- */
+const TICKET_CHIPS   = 10;            // ticket price in chips (10 chips = 1 EVOTE weight)
+const HOUSE_FEE_PCT  = 10;            // % of each ticket kept by the house; the rest goes into the pot
+const PRIZE_PCT      = [1 => 50, 2 => 30, 3 => 20];   // % of the pot for 1st / 2nd / 3rd
+const DRAW_DURATION  = 3600;          // seconds per round
+const MAX_BUY        = 500;           // tickets per purchase
+
+require __DIR__ . '/evote-games.php';
+
+/* ---------------- storage ---------------- */
+function lotto_db(): PDO {
+    static $done = false;
+    $db = eg_db();
+    if (!$done) {
+        $db->exec(<<<'SQL'
+CREATE TABLE IF NOT EXISTS lotto_names (player TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lotto_draws (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, mode TEXT NOT NULL, pot INTEGER NOT NULL DEFAULT 0, carry_in INTEGER NOT NULL DEFAULT 0,
+  total_tickets INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', seed TEXT NOT NULL, seed_hash TEXT NOT NULL,
+  tickets_hash TEXT NOT NULL DEFAULT '', carry_out INTEGER NOT NULL DEFAULT 0, opened_at INTEGER NOT NULL, draw_at INTEGER NOT NULL, drawn_at INTEGER);
+CREATE INDEX IF NOT EXISTS idx_lotto_draws ON lotto_draws(mode, status);
+CREATE TABLE IF NOT EXISTS lotto_tickets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, draw_id INTEGER NOT NULL, player TEXT NOT NULL, number INTEGER NOT NULL, entropy TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lotto_tickets ON lotto_tickets(draw_id, number);
+CREATE INDEX IF NOT EXISTS idx_lotto_tickets_player ON lotto_tickets(player, draw_id);
+CREATE TABLE IF NOT EXISTS lotto_winners (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, draw_id INTEGER NOT NULL, mode TEXT NOT NULL, place INTEGER NOT NULL, player TEXT NOT NULL,
+  number INTEGER NOT NULL, amount INTEGER NOT NULL, ts INTEGER NOT NULL);
+SQL);
+        $done = true;
+    }
     return $db;
 }
+/* Open pots hold players' money until the draw: count them as owed, never as free bankroll. */
+eg_add_liability(fn() => (int)lotto_db()->query("SELECT COALESCE(SUM(pot),0) FROM lotto_draws WHERE status='active' AND mode='real'")->fetchColumn());
+eg_route();                           // wallet API (?eg=...) and admin page (?admin) - after the hook above
 
-function initDB($db) {
-    $db->exec("CREATE TABLE IF NOT EXISTS tokens (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        token TEXT UNIQUE NOT NULL,
-        name TEXT NOT NULL DEFAULT 'Anonymous',
-        balance INTEGER NOT NULL DEFAULT 1000,
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )");
-    $db->exec("CREATE TABLE IF NOT EXISTS draws (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        pot INTEGER NOT NULL DEFAULT 0,
-        total_tickets INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT 'active',
-        draw_at DATETIME NOT NULL,
-        drawn_at DATETIME NULL
-    )");
-    $db->exec("CREATE TABLE IF NOT EXISTS tickets (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        token_id INTEGER NOT NULL,
-        draw_id INTEGER NOT NULL,
-        ticket_number INTEGER NOT NULL,
-        purchased_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )");
-    $db->exec("CREATE TABLE IF NOT EXISTS winners (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        draw_id INTEGER NOT NULL,
-        place INTEGER NOT NULL,
-        token_id INTEGER NOT NULL,
-        ticket_number INTEGER NOT NULL,
-        amount INTEGER NOT NULL,
-        drawn_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )");
-    $db->exec("CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    )");
-    $db->exec("CREATE INDEX IF NOT EXISTS idx_tickets_draw ON tickets(draw_id)");
-    $db->exec("CREATE INDEX IF NOT EXISTS idx_tickets_token ON tickets(token_id)");
-
-    // Default admin password
-    $stmt = $db->query("SELECT value FROM settings WHERE key = 'admin_hash'");
-    if (!$stmt->fetch()) {
-        $db->prepare("INSERT INTO settings (key, value) VALUES ('admin_hash', ?)")
-           ->execute([password_hash('admin', PASSWORD_DEFAULT)]);
+function lotto_name(string $player): string {
+    $q = lotto_db()->prepare('SELECT name FROM lotto_names WHERE player=?'); $q->execute([$player]);
+    $n = $q->fetchColumn();
+    if ($n !== false) return (string)$n;
+    $n = 'Player_' . substr($player, 0, 4);
+    lotto_db()->prepare('INSERT OR IGNORE INTO lotto_names(player,name) VALUES(?,?)')->execute([$player, $n]);
+    return $n;
+}
+function lotto_open(string $mode, int $carry = 0): array {
+    $seed = bin2hex(random_bytes(32));
+    lotto_db()->prepare('INSERT INTO lotto_draws(mode,pot,carry_in,seed,seed_hash,opened_at,draw_at) VALUES(?,?,?,?,?,?,?)')
+        ->execute([$mode, $carry, $carry, $seed, hash('sha256', $seed), time(), time() + DRAW_DURATION]);
+    return lotto_active($mode, false);
+}
+function lotto_active(string $mode, bool $create = true): ?array {
+    $q = lotto_db()->prepare("SELECT * FROM lotto_draws WHERE mode=? AND status='active' ORDER BY id DESC LIMIT 1"); $q->execute([$mode]);
+    $d = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$d && $create) {
+        $d = eg_lock(function () use ($mode, $q) {        // re-check under the lock: never two open rounds per mode
+            $q->execute([$mode]); $d = $q->fetch(PDO::FETCH_ASSOC);
+            if ($d) return $d;
+            $c = lotto_db()->prepare("SELECT carry_out FROM lotto_draws WHERE mode=? AND status='completed' ORDER BY id DESC LIMIT 1"); $c->execute([$mode]);
+            return lotto_open($mode, (int)($c->fetchColumn() ?: 0));
+        });
     }
-
-    // Ensure active draw exists
-    $stmt = $db->query("SELECT COUNT(*) FROM draws WHERE status = 'active'");
-    if ($stmt->fetchColumn() == 0) {
-        $drawAt = date('Y-m-d H:i:s', time() + DRAW_DURATION);
-        $db->prepare("INSERT INTO draws (pot, total_tickets, status, draw_at) VALUES (0, 0, 'active', ?)")
-           ->execute([$drawAt]);
-    }
+    return $d ?: null;
+}
+function lotto_tickets(int $drawId): array {
+    $q = lotto_db()->prepare('SELECT number, entropy, player FROM lotto_tickets WHERE draw_id=? ORDER BY number'); $q->execute([$drawId]);
+    return $q->fetchAll(PDO::FETCH_ASSOC);
+}
+/* SHA-256 over "number:entropy" lines, in ticket order (the browser re-computes this to verify). */
+function lotto_tickets_hash(array $tickets): string {
+    return hash('sha256', implode("\n", array_map(fn($t) => $t['number'] . ':' . $t['entropy'], $tickets)));
 }
 
-function getActiveDraw($db) {
-    $stmt = $db->query("SELECT * FROM draws WHERE status = 'active' ORDER BY id DESC LIMIT 1");
-    $draw = $stmt->fetch();
-    if (!$draw) {
-        $drawAt = date('Y-m-d H:i:s', time() + DRAW_DURATION);
-        $db->prepare("INSERT INTO draws (pot, total_tickets, status, draw_at) VALUES (0, 0, 'active', ?)")
-           ->execute([$drawAt]);
-        $draw = $db->query("SELECT * FROM draws WHERE status = 'active' ORDER BY id DESC LIMIT 1")->fetch();
-    }
-    return $draw;
-}
-
-function getSetting($db, $key) {
-    $stmt = $db->prepare("SELECT value FROM settings WHERE key = ?");
-    $stmt->execute([$key]);
-    return $stmt->fetchColumn();
-}
-
-// ============================================================================
-// SESSION / AUTH
-// ============================================================================
-function getToken($db) {
-    $token = $_COOKIE[TOKEN_COOKIE] ?? null;
-    if ($token) {
-        $stmt = $db->prepare("SELECT * FROM tokens WHERE token = ?");
-        $stmt->execute([$token]);
-        $existing = $stmt->fetch();
-        if ($existing) return $existing;
-    }
-    $token = bin2hex(random_bytes(16));
-    $randomName = 'Player_' . substr($token, 0, 4);
-    $db->prepare("INSERT INTO tokens (token, name, balance) VALUES (?, ?, 1000)")
-       ->execute([$token, $randomName]);
-    setcookie(TOKEN_COOKIE, $token, time() + 31536000, '/', '', false, false);
-    $id = $db->lastInsertId();
-    return $db->query("SELECT * FROM tokens WHERE id = $id")->fetch();
-}
-
-function isAdmin() {
-    $val = $_COOKIE[ADMIN_COOKIE] ?? '';
-    return $val === 'authenticated';
-}
-
-function verifyAdminPassword($db, $password) {
-    $hash = getSetting($db, 'admin_hash');
-    if (!$hash) return false;
-    return password_verify($password, $hash);
-}
-
-// ============================================================================
-// API
-// ============================================================================
-function handleAPI() {
-    $action = $_GET['action'] ?? $_POST['action'] ?? '';
-    if (!$action) return false;
-
-    $db = getDB();
-    $token = getToken($db);
-
-    header('Content-Type: application/json');
-    header('Cache-Control: no-cache, no-store, must-revalidate');
-
+/* Runs the draw for $mode if its countdown is over (call inside eg_lock). Returns the winners or null. */
+function lotto_draw_if_due(string $mode, bool $force = false): ?array {
+    $d = lotto_active($mode);
+    if (!$force && $d['draw_at'] > time()) return null;
+    $db = lotto_db(); $db->beginTransaction();
     try {
+        $tickets = lotto_tickets((int)$d['id']);
+        $th = lotto_tickets_hash($tickets);
+        $f = new EgFair($d['seed'], $th, (int)$d['id']);
+        $pot = (int)$d['pot']; $paid = 0; $winners = [];
+        $left = $tickets;
+        foreach (PRIZE_PCT as $place => $pct) {
+            if (!$left) break;
+            $i = $f->int(count($left));
+            $t = $left[$i]; array_splice($left, $i, 1);
+            $amount = intdiv(intdiv($pot, EG_CHIP_M) * $pct, 100) * EG_CHIP_M;    // whole chips; the rest rolls over
+            eg_give($t['player'], $mode, $amount);
+            $db->prepare('INSERT INTO lotto_winners(draw_id,mode,place,player,number,amount,ts) VALUES(?,?,?,?,?,?,?)')
+               ->execute([$d['id'], $mode, $place, $t['player'], $t['number'], $amount, time()]);
+            $paid += $amount;
+            $winners[] = ['place' => $place, 'number' => (int)$t['number'], 'amount' => eg_chips($amount), 'name' => lotto_name($t['player'])];
+        }
+        $carry = $pot - $paid;                         // unawarded places + rounding -> next pot
+        $db->prepare("UPDATE lotto_draws SET status='completed', tickets_hash=?, carry_out=?, drawn_at=? WHERE id=? AND status='active'")
+           ->execute([$th, $carry, time(), $d['id']]);
+        lotto_open($mode, $carry);
+        $db->commit();
+        return ['draw_id' => (int)$d['id'], 'winners' => $winners];
+    } catch (Throwable $e) { $db->rollBack(); throw $e; }
+}
+function lotto_run_due(): void {
+    foreach (['real', 'practice'] as $m) {
+        if ($m === 'practice' && !EG_PRACTICE) continue;
+        $d = lotto_active($m);
+        if ($d['draw_at'] <= time()) eg_lock(fn() => lotto_draw_if_due($m));
+    }
+}
+
+/* ---------------- CLI: php index.php draw  (runs any draw that is due - handy for cron) ---------------- */
+if (PHP_SAPI === 'cli') {
+    if (($argv[1] ?? '') === 'draw') { lotto_run_due(); echo "ok\n"; }
+    else echo "Usage: php index.php draw   (runs due draws)\nAdmin: open index.php?admin in a browser\n";
+    exit;
+}
+
+/* ---------------- game API: POST ?action=<name>, application/json, same origin ---------------- */
+function lotto_status(string $mode): array {
+    $p = eg_player(true);
+    $d = lotto_active($mode);
+    $db = lotto_db();
+    $q = $db->prepare('SELECT COUNT(*) FROM lotto_tickets WHERE player=? AND draw_id=?'); $q->execute([$p['id'], $d['id']]);
+    $mine = (int)$q->fetchColumn();
+    $q = $db->prepare('SELECT player, COUNT(*) n FROM lotto_tickets WHERE draw_id=? GROUP BY player ORDER BY n DESC LIMIT 50'); $q->execute([$d['id']]);
+    $players = array_map(fn($r) => ['name' => lotto_name($r['player']), 'ticket_count' => (int)$r['n'], 'me' => $r['player'] === $p['id']], $q->fetchAll(PDO::FETCH_ASSOC));
+    $q = $db->prepare('SELECT draw_id, place, player, number, amount FROM lotto_winners WHERE mode=? ORDER BY id DESC LIMIT 20'); $q->execute([$mode]);
+    $wins = array_map(fn($r) => ['draw_id' => (int)$r['draw_id'], 'place' => (int)$r['place'], 'name' => lotto_name($r['player']), 'ticket_number' => (int)$r['number'],
+                                 'amount' => eg_chips((int)$r['amount']), 'me' => $r['player'] === $p['id']], $q->fetchAll(PDO::FETCH_ASSOC));
+    $q = $db->prepare("SELECT id FROM lotto_draws WHERE mode=? AND status='completed' ORDER BY id DESC LIMIT 1"); $q->execute([$mode]);
+    $last = (int)($q->fetchColumn() ?: 0);
+    $pot = (int)$d['pot'];
+    $chips = eg_chips(eg_balance($p, $mode));
+    return ['success' => true, 'mode' => $mode, 'ready' => eg_ready(), 'paused' => eg_setting('paused') === '1', 'practice_on' => EG_PRACTICE,
+        'chip' => eg_chip_weight(),
+        'me' => ['name' => lotto_name($p['id']), 'balance' => $chips, 'balance_weight' => eg_fmt(eg_balance($p, $mode)), 'claim_wait' => eg_claim_wait($p)],
+        'draw' => ['id' => (int)$d['id'], 'pot' => eg_chips($pot), 'pot_weight' => eg_fmt($pot), 'carry_in' => eg_chips((int)$d['carry_in']),
+                   'total_tickets' => (int)$d['total_tickets'], 'ticket_price' => TICKET_CHIPS, 'seconds_left' => max(0, (int)$d['draw_at'] - time()),
+                   'seed_hash' => $d['seed_hash'],
+                   'payouts' => ['1st' => intdiv(eg_chips($pot) * PRIZE_PCT[1], 100), '2nd' => intdiv(eg_chips($pot) * PRIZE_PCT[2], 100), '3rd' => intdiv(eg_chips($pot) * PRIZE_PCT[3], 100)]],
+        'my_tickets' => $mine, 'my_odds' => $d['total_tickets'] > 0 ? round($mine / $d['total_tickets'] * 100, 2) : 0,
+        'players' => $players, 'player_count' => count($players), 'recent_winners' => $wins, 'last_draw' => $last];
+}
+function lotto_api(string $action): void {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') eg_fail('POST required', 405);
+    if (!eg_same_origin()) eg_fail('cross-origin blocked', 403);
+    if (stripos((string)($_SERVER['CONTENT_TYPE'] ?? ''), 'application/json') === false) eg_fail('application/json required', 415);
+    $in = json_decode((string)file_get_contents('php://input'), true); if (!is_array($in)) $in = [];
+    $mode = eg_mode();
+    try {
+        lotto_run_due();
         switch ($action) {
-            case 'status':
-                // If the active round has expired, complete it automatically.
-                // The draw routine uses a database write lock so simultaneous
-                // visitors cannot complete or pay out the same round twice.
-                $draw = getActiveDraw($db);
-                if (strtotime($draw['draw_at']) <= time()) {
-                    performDraw($db, true);
-                    $draw = getActiveDraw($db);
-                }
-
-                $stmt = $db->prepare("SELECT COUNT(*) FROM tickets WHERE token_id = ? AND draw_id = ?");
-                $stmt->execute([$token['id'], $draw['id']]);
-                $myTickets = (int)$stmt->fetchColumn();
-
-                // FIXED: was tok.id, now t.id
-                $stmt = $db->prepare("
-                    SELECT t.id as token_id, t.name, COUNT(*) as ticket_count
-                    FROM tickets ti
-                    JOIN tokens t ON t.id = ti.token_id
-                    WHERE ti.draw_id = ?
-                    GROUP BY t.id
-                    ORDER BY ticket_count DESC
-                    LIMIT 50
-                ");
-                $stmt->execute([$draw['id']]);
-                $players = $stmt->fetchAll();
-
-                $stmt = $db->query("
-                    SELECT w.place, w.amount, t.name, w.ticket_number, w.drawn_at
-                    FROM winners w JOIN tokens t ON w.token_id = t.id
-                    ORDER BY w.id DESC LIMIT 20
-                ");
-                $recentWinners = $stmt->fetchAll();
-
-                $odds = $draw['total_tickets'] > 0 ? round(($myTickets / $draw['total_tickets']) * 100, 2) : 0;
-                $secondsLeft = max(0, strtotime($draw['draw_at']) - time());
-
-                echo json_encode([
-                    'success' => true,
-                    'me' => [
-                        'id' => (int)$token['id'],
-                        'name' => $token['name'],
-                        'balance' => (int)$token['balance'],
-                    ],
-                    'draw' => [
-                        'id' => (int)$draw['id'],
-                        'pot' => (int)$draw['pot'],
-                        'total_tickets' => (int)$draw['total_tickets'],
-                        'ticket_price' => TICKET_PRICE,
-                        'seconds_left' => $secondsLeft,
-                        'payouts' => [
-                            '1st' => (int)($draw['pot'] * PAYOUT_1ST),
-                            '2nd' => (int)($draw['pot'] * PAYOUT_2ND),
-                            '3rd' => (int)($draw['pot'] * PAYOUT_3RD),
-                        ]
-                    ],
-                    'my_tickets' => $myTickets,
-                    'my_odds' => $odds,
-                    'players' => $players,
-                    'player_count' => count($players),
-                    'recent_winners' => $recentWinners,
-                    'is_admin' => isAdmin(),
-                ]);
-                break;
-
-            case 'buy':
-                $quantity = max(1, min(1000, (int)($_POST['quantity'] ?? $_GET['quantity'] ?? 1)));
-                $totalCost = $quantity * TICKET_PRICE;
-
-                if ($token['balance'] < $totalCost) {
-                    echo json_encode(['success' => false, 'error' => 'Insufficient balance']);
-                    break;
-                }
-
-                $draw = getActiveDraw($db);
-                if (strtotime($draw['draw_at']) < time()) {
-                    echo json_encode(['success' => false, 'error' => 'Draw is due! Wait for admin to trigger it.']);
-                    break;
-                }
-
-                $db->beginTransaction();
+        case 'status': eg_out(lotto_status($mode) + ['ok' => true]);
+        case 'buy': {
+            $qty = (int)($in['quantity'] ?? 0);
+            if ($qty < 1 || $qty > MAX_BUY) eg_fail('buy 1 to ' . MAX_BUY . ' tickets at a time');
+            $ent = strtolower((string)($in['entropy'] ?? ''));
+            if (!preg_match('/^[0-9a-f]{16,64}$/', $ent)) eg_fail('missing ticket randomness - reload the page');
+            $res = eg_lock(function () use ($mode, $qty, $ent) {
+                $d = lotto_active($mode);
+                if ($d['draw_at'] <= time()) { lotto_draw_if_due($mode); $d = lotto_active($mode); }   // round just ended: buy into the next one
+                $cost = $qty * TICKET_CHIPS * EG_CHIP_M;
+                $db = lotto_db(); $db->beginTransaction();
                 try {
-                    $db->prepare("UPDATE tokens SET balance = balance - ? WHERE id = ?")
-                       ->execute([$totalCost, $token['id']]);
-
-                    $stmt = $db->prepare("SELECT COALESCE(MAX(ticket_number), 0) + 1 FROM tickets WHERE draw_id = ?");
-                    $stmt->execute([$draw['id']]);
-                    $startNumber = (int)$stmt->fetchColumn();
-
-                    $stmt = $db->prepare("INSERT INTO tickets (token_id, draw_id, ticket_number) VALUES (?, ?, ?)");
-                    for ($i = 0; $i < $quantity; $i++) {
-                        $stmt->execute([$token['id'], $draw['id'], $startNumber + $i]);
-                    }
-
-                    $potAddition = (int)($totalCost * (1 - HOUSE_FEE));
-                    $db->prepare("UPDATE draws SET pot = pot + ?, total_tickets = total_tickets + ? WHERE id = ?")
-                       ->execute([$potAddition, $quantity, $draw['id']]);
-
+                    $p = eg_take($mode, $cost);
+                    $start = (int)$db->query('SELECT COALESCE(MAX(number),0)+1 FROM lotto_tickets WHERE draw_id=' . (int)$d['id'])->fetchColumn();
+                    $ins = $db->prepare('INSERT INTO lotto_tickets(draw_id,player,number,entropy,ts) VALUES(?,?,?,?,?)');
+                    for ($i = 0; $i < $qty; $i++) $ins->execute([$d['id'], $p['id'], $start + $i, $ent, time()]);
+                    $toPot = intdiv($qty * TICKET_CHIPS * (100 - HOUSE_FEE_PCT), 100) * EG_CHIP_M;   // whole chips into the pot, the rest is the house fee
+                    $db->prepare('UPDATE lotto_draws SET pot=pot+?, total_tickets=total_tickets+? WHERE id=?')->execute([$toPot, $qty, $d['id']]);
                     $db->commit();
-
-                    // Return updated data immediately
-                    $stmt = $db->prepare("SELECT balance FROM tokens WHERE id = ?");
-                    $stmt->execute([$token['id']]);
-                    $newBalance = (int)$stmt->fetchColumn();
-
-                    $stmt = $db->prepare("SELECT COUNT(*) FROM tickets WHERE token_id = ? AND draw_id = ?");
-                    $stmt->execute([$token['id'], $draw['id']]);
-                    $newMyTickets = (int)$stmt->fetchColumn();
-
-                    $stmt = $db->prepare("SELECT pot, total_tickets FROM draws WHERE id = ?");
-                    $stmt->execute([$draw['id']]);
-                    $newDraw = $stmt->fetch();
-
-                    echo json_encode([
-                        'success' => true,
-                        'tickets_bought' => $quantity,
-                        'cost' => $totalCost,
-                        'balance' => $newBalance,
-                        'my_tickets' => $newMyTickets,
-                        'pot' => (int)$newDraw['pot'],
-                        'total_tickets' => (int)$newDraw['total_tickets'],
-                        'odds' => $newDraw['total_tickets'] > 0 ? round(($newMyTickets / $newDraw['total_tickets']) * 100, 2) : 0,
-                    ]);
-                } catch (Exception $e) {
-                    $db->rollBack();
-                    echo json_encode(['success' => false, 'error' => 'Purchase failed: ' . $e->getMessage()]);
-                }
-                break;
-
-            case 'claim_free':
-                $lastClaim = (int)($_COOKIE[CLAIM_COOKIE] ?? 0);
-                $elapsed = time() - $lastClaim;
-                if ($elapsed < CLAIM_COOLDOWN) {
-                    $remaining = CLAIM_COOLDOWN - $elapsed;
-                    echo json_encode(['success' => false, 'error' => 'Wait ' . ceil($remaining / 60) . ' min']);
-                    break;
-                }
-                $db->prepare("UPDATE tokens SET balance = balance + ? WHERE id = ?")
-                   ->execute([FREE_CREDITS, $token['id']]);
-                setcookie(CLAIM_COOKIE, (string)time(), time() + 3600, '/', '', false, false);
-                $newBalance = (int)$token['balance'] + FREE_CREDITS;
-                echo json_encode(['success' => true, 'message' => "Claimed $FREE_CREDITS credits!", 'balance' => $newBalance]);
-                break;
-
-            case 'set_name':
-                $name = trim($_POST['name'] ?? $_GET['name'] ?? '');
-                if ($name === '' || mb_strlen($name) > 20) {
-                    echo json_encode(['success' => false, 'error' => 'Name must be 1-20 characters']);
-                    break;
-                }
-                $name = preg_replace('/[^\w\s\-_.]/', '', $name);
-                $db->prepare("UPDATE tokens SET name = ? WHERE id = ?")->execute([$name, $token['id']]);
-                echo json_encode(['success' => true, 'name' => $name]);
-                break;
-
-            case 'my_tickets':
-                $draw = getActiveDraw($db);
-                $stmt = $db->prepare("SELECT ticket_number FROM tickets WHERE token_id = ? AND draw_id = ? ORDER BY ticket_number");
-                $stmt->execute([$token['id'], $draw['id']]);
-                $tickets = $stmt->fetchAll(PDO::FETCH_COLUMN);
-                echo json_encode(['success' => true, 'tickets' => $tickets]);
-                break;
-
-            case 'login_admin':
-                $password = $_POST['password'] ?? '';
-                if (verifyAdminPassword($db, $password)) {
-                    setcookie(ADMIN_COOKIE, 'authenticated', time() + 86400, '/', '', false, false);
-                    echo json_encode(['success' => true, 'message' => 'Admin login successful']);
-                } else {
-                    echo json_encode(['success' => false, 'error' => 'Wrong password']);
-                }
-                break;
-
-            case 'logout_admin':
-                setcookie(ADMIN_COOKIE, '', time() - 3600, '/', '', false, false);
-                echo json_encode(['success' => true]);
-                break;
-
-            case 'draw':
-                $draw = getActiveDraw($db);
-                if (strtotime($draw['draw_at']) > time()) {
-                    echo json_encode(['success' => false, 'error' => 'Countdown not finished yet']);
-                    break;
-                }
-                // Check admin: either already logged in OR password provided this request
-                $password = $_POST['password'] ?? '';
-                $hasAuth = isAdmin() || (!empty($password) && verifyAdminPassword($db, $password));
-                if (!$hasAuth) {
-                    echo json_encode(['success' => false, 'error' => 'Admin authentication required']);
-                    break;
-                }
-                $result = performDraw($db, true);
-                echo json_encode($result);
-                break;
-
-            default:
-                echo json_encode(['success' => false, 'error' => 'Unknown action']);
+                    return ['first' => $start, 'last' => $start + $qty - 1, 'cost' => $qty * TICKET_CHIPS];
+                } catch (Throwable $e) { $db->rollBack(); throw $e; }
+            });
+            eg_out(['ok' => true, 'success' => true, 'tickets_bought' => $qty, 'cost' => $res['cost'], 'first' => $res['first'], 'last' => $res['last']] + lotto_status($mode));
         }
-    } catch (Exception $e) {
-        echo json_encode(['success' => false, 'error' => 'Server error: ' . $e->getMessage()]);
-    }
-    exit;
-}
-
-function performDraw($db, $requireDue = false) {
-    // SQLite's IMMEDIATE transaction serializes draw attempts. A second
-    // request will see the next active round rather than paying twice.
-    $db->exec('BEGIN IMMEDIATE');
-
-    try {
-        $draw = getActiveDraw($db);
-        if (!$draw) {
-            $db->exec('COMMIT');
-            return ['success' => false, 'error' => 'No active draw'];
+        case 'set_name': {
+            $p = eg_player(true);
+            $name = trim(preg_replace('/[^\w\s\-.]/u', '', (string)($in['name'] ?? '')) ?? '');
+            if ($name === '' || mb_strlen($name) > 20) eg_fail('name: 1-20 letters, digits, spaces, - _ .');
+            lotto_db()->prepare('INSERT INTO lotto_names(player,name) VALUES(?,?) ON CONFLICT(player) DO UPDATE SET name=excluded.name')->execute([$p['id'], $name]);
+            eg_out(['ok' => true, 'success' => true, 'name' => $name]);
         }
-
-        if ($requireDue && strtotime($draw['draw_at']) > time()) {
-            $db->exec('COMMIT');
-            return ['success' => false, 'not_due' => true, 'error' => 'Draw is not due yet'];
+        case 'my_tickets': {
+            $p = eg_player(true); $d = lotto_active($mode);
+            $q = lotto_db()->prepare('SELECT number FROM lotto_tickets WHERE player=? AND draw_id=? ORDER BY number'); $q->execute([$p['id'], $d['id']]);
+            eg_out(['ok' => true, 'success' => true, 'tickets' => array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN))]);
         }
-
-        $stmt = $db->prepare("SELECT ti.*, t.name FROM tickets ti JOIN tokens t ON t.id = ti.token_id WHERE ti.draw_id = ?");
-        $stmt->execute([$draw['id']]);
-        $allTickets = $stmt->fetchAll();
-
-        $drawnTicketIds = [];
-        $winners = [];
-        $prizes = [
-            1 => (int)($draw['pot'] * PAYOUT_1ST),
-            2 => (int)($draw['pot'] * PAYOUT_2ND),
-            3 => (int)($draw['pot'] * PAYOUT_3RD),
-        ];
-
-        for ($place = 1; $place <= 3; $place++) {
-            $available = array_filter($allTickets, fn($t) => !in_array($t['id'], $drawnTicketIds));
-            if (empty($available)) break;
-
-            $winner = $available[array_rand($available)];
-            $drawnTicketIds[] = $winner['id'];
-
-            $db->prepare("UPDATE tokens SET balance = balance + ? WHERE id = ?")
-               ->execute([$prizes[$place], $winner['token_id']]);
-            $db->prepare("INSERT INTO winners (draw_id, place, token_id, ticket_number, amount) VALUES (?, ?, ?, ?, ?)")
-               ->execute([$draw['id'], $place, $winner['token_id'], $winner['ticket_number'], $prizes[$place]]);
-
-            $winners[] = [
-                'place' => $place,
-                'ticket_number' => $winner['ticket_number'],
-                'amount' => $prizes[$place],
-                'name' => $winner['name'],
-            ];
+        case 'draw_info': {                       // everything needed to re-check a finished draw
+            $id = (int)($in['id'] ?? 0);
+            $q = lotto_db()->prepare("SELECT * FROM lotto_draws WHERE id=? AND status='completed'"); $q->execute([$id]);
+            $d = $q->fetch(PDO::FETCH_ASSOC); if (!$d) eg_fail('no finished draw with that number');
+            $w = lotto_db()->prepare('SELECT place, number, amount FROM lotto_winners WHERE draw_id=? ORDER BY place'); $w->execute([$id]);
+            eg_out(['ok' => true, 'success' => true, 'draw' => ['id' => (int)$d['id'], 'mode' => $d['mode'], 'seed' => $d['seed'], 'seed_hash' => $d['seed_hash'],
+                'tickets_hash' => $d['tickets_hash'], 'pot' => eg_chips((int)$d['pot']), 'carry_out' => eg_chips((int)$d['carry_out']),
+                'tickets' => array_map(fn($t) => [(int)$t['number'], $t['entropy']], lotto_tickets($id)),
+                'winners' => array_map(fn($r) => ['place' => (int)$r['place'], 'number' => (int)$r['number'], 'amount' => eg_chips((int)$r['amount'])], $w->fetchAll(PDO::FETCH_ASSOC))]]);
         }
-
-        // Complete even an empty round, so the site can keep cycling.
-        $db->prepare("UPDATE draws SET status = 'completed', drawn_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'active'")
-           ->execute([$draw['id']]);
-
-        $drawAt = date('Y-m-d H:i:s', time() + DRAW_DURATION);
-        $db->prepare("INSERT INTO draws (pot, total_tickets, status, draw_at) VALUES (0, 0, 'active', ?)")
-           ->execute([$drawAt]);
-
-        $db->exec('COMMIT');
-        return ['success' => true, 'winners' => $winners, 'old_pot' => (int)$draw['pot']];
-    } catch (Throwable $e) {
-        $db->exec('ROLLBACK');
-        throw $e;
-    }
+        default: eg_fail('unknown action', 404);
+        }
+    } catch (Throwable $e) { eg_fail($e->getMessage()); }
 }
+if (isset($_GET['action'])) lotto_api((string)$_GET['action']);
 
-// CLI
-if (php_sapi_name() === 'cli') {
-    $db = getDB();
-    if (($argv[1] ?? '') === 'draw') {
-        echo json_encode(performDraw($db), JSON_PRETTY_PRINT) . "\n";
-    } elseif (($argv[1] ?? '') === 'set-admin') {
-        $pass = $argv[2] ?? '';
-        if (strlen($pass) < 4) { echo "Password too short (min 4 chars)\n"; exit(1); }
-        $db->prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_hash', ?)")
-           ->execute([password_hash($pass, PASSWORD_DEFAULT)]);
-        echo "Admin password updated.\n";
-    } else {
-        echo "Usage:\n  php lottery.php draw\n  php lottery.php set-admin <password>\n";
-    }
-    exit;
-}
-
-// API mode
-if (!empty($_GET['action']) || !empty($_POST['action'])) {
-    handleAPI();
-}
-
-// ============================================================================
-// HTML
-// ============================================================================
-$db = getDB();
-$token = getToken($db);
-$draw = getActiveDraw($db);
+/* ---------------- page ---------------- */
+try { lotto_run_due(); } catch (Throwable $e) { /* the page still loads; the next visit retries */ }
+$mode   = eg_mode();
+$player = eg_player(true);
+$st     = lotto_status($mode);
+header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-store');
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -573,6 +363,17 @@ header h1 {
 .status-badge { display: inline-block; padding: 4px 10px; border-radius: 12px; font-size: 0.8em; font-weight: bold; }
 .status-badge.admin { background: #ef4444; color: #fff; }
 .status-badge.user { background: rgba(255,255,255,0.1); color: #a0a0b0; }
+.modebar { display:flex; gap:8px; align-items:center; justify-content:center; flex-wrap:wrap; margin-top:12px; }
+.modebtn, .walletbtn { border-radius:999px; padding:6px 14px; font-weight:700; font-size:.8em; letter-spacing:.08em; cursor:pointer; }
+.modebtn { border:1px solid #fbbf24; background:rgba(251,191,36,.12); color:#fde68a; }
+.modebtn.practice { border-color:#4ade80; background:rgba(74,222,128,.1); color:#bbf7d0; }
+.walletbtn { border:0; background:linear-gradient(135deg,#fbbf24,#f59e0b); color:#1a1a2e; }
+.notice { max-width:1000px; margin:0 auto 16px; padding:10px 14px; border-radius:10px; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.35); text-align:center; }
+.fair-panel { background: rgba(99,102,241,0.06); border: 1px solid rgba(99,102,241,0.3); }
+.fair-panel h3 { color: #a5b4fc; }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .8em; word-break: break-all; color:#c7d2fe; }
+.ok { color:#4ade80; } .bad { color:#f87171; }
+.eg-root { --eg-accent:#fbbf24; --eg-bg:#11132a; --eg-panel:#1a1d3d; --eg-line:#2e3366; --eg-btn:#252a55; }
 .modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.7); display: none; align-items: center; justify-content: center; z-index: 2000; }
 .modal-overlay.active { display: flex; }
 .modal { background: #1a1a2e; border: 1px solid rgba(255,255,255,0.2); border-radius: 12px; padding: 30px; max-width: 400px; width: 90%; }
@@ -586,8 +387,15 @@ header h1 {
 <div class="container">
     <header>
         <h1>🎰 Lucky Draw Lottery</h1>
-        <p class="subtitle">Buy tickets. Win big. No signup required.</p>
+        <p class="subtitle">Buy tickets with EVOTE. Win big. No signup required.</p>
+        <div class="modebar">
+            <button class="modebtn <?= $mode ?>" id="modeBtn" title="Real EVOTE or practice chips - change it in the wallet"><?= $mode === 'practice' ? 'PRACTICE CHIPS' : 'REAL EVOTE' ?></button>
+            <button class="walletbtn" id="walletBtn" title="Deposit, cash out, recovery key">◈ WALLET</button>
+        </div>
     </header>
+    <div class="notice" id="notice" style="display:<?= ($mode === 'real' && (!$st['ready'] || $st['paused'])) ? 'block' : 'none' ?>">
+        <?= !$st['ready'] ? 'Real-EVOTE play isn\'t set up on this site yet' . (EG_PRACTICE ? ' - open the wallet and switch to practice chips.' : '.') : 'Real-EVOTE ticket sales are paused by the admin.' ?>
+    </div>
 
     <div class="dashboard">
         <div class="card player-info">
@@ -595,32 +403,35 @@ header h1 {
             <div class="info-row">
                 <span class="label">Name:</span>
                 <div class="name-display">
-                    <span class="name-value" id="myName"><?= htmlspecialchars($token['name']) ?></span>
+                    <span class="name-value" id="myName"><?= htmlspecialchars($st['me']['name']) ?></span>
                     <button class="name-edit-btn" id="editNameBtn" title="Change name">✏️</button>
                 </div>
             </div>
             <div class="info-row">
                 <span class="label">Balance:</span>
-                <span><span class="value balance" id="balance"><?= number_format($token['balance']) ?></span><span class="credits">credits</span></span>
+                <span><span class="value balance" id="balance"><?= number_format($st['me']['balance']) ?></span><span class="credits" id="balUnit"><?= $mode === 'practice' ? 'practice chips' : 'chips' ?></span></span>
             </div>
-            <button class="btn btn-small btn-claim" id="claimBtn">+ Claim Free Credits</button>
-            <p class="hint">1000 credits on first visit. Claim <?= FREE_CREDITS ?> more every 5 min!</p>
+            <p class="hint" id="balWeight"><?= $mode === 'practice' ? 'play money - can\'t be cashed out' : '= ' . htmlspecialchars($st['me']['balance_weight']) . ' EVOTE · 1 chip = ' . htmlspecialchars($st['chip']) . ' weight' ?></p>
+            <?php if (EG_PRACTICE): ?>
+            <button class="btn btn-small btn-claim" id="claimBtn">+ Claim Practice Chips</button>
+            <p class="hint"><?= EG_PRACTICE_START ?> practice chips on first visit. Claim <?= EG_PRACTICE_CLAIM ?> more every <?= (int)(EG_PRACTICE_COOLDOWN / 60) ?> min (play money).</p>
+            <?php endif; ?>
         </div>
 
         <div class="card draw-info">
-            <h3>Draw #<span id="drawId"><?= $draw['id'] ?></span></h3>
+            <h3>Draw #<span id="drawId"><?= $st['draw']['id'] ?></span> <small style="opacity:.6;font-size:.7em"><?= $mode === 'practice' ? 'PRACTICE' : 'REAL EVOTE' ?></small></h3>
             <div class="timer" id="timerBox">
                 <div class="timer-amount" id="timer">--:--:--</div>
                 <div class="timer-label">Time until draw</div>
             </div>
             <div class="pot">
-                <div class="pot-amount" id="pot"><?= number_format($draw['pot']) ?></div>
-                <div class="pot-label">Current Pot</div>
+                <div class="pot-amount" id="pot"><?= number_format($st['draw']['pot']) ?></div>
+                <div class="pot-label" id="potLabel">Current Pot (chips<?= $mode === 'real' ? ' = ' . htmlspecialchars($st['draw']['pot_weight']) . ' EVOTE' : '' ?>)</div>
             </div>
             <div class="draw-stats">
-                <div class="stat"><span class="stat-value" id="totalTickets"><?= $draw['total_tickets'] ?></span><span class="stat-label">Tickets</span></div>
+                <div class="stat"><span class="stat-value" id="totalTickets"><?= $st['draw']['total_tickets'] ?></span><span class="stat-label">Tickets</span></div>
                 <div class="stat"><span class="stat-value" id="playerCount">0</span><span class="stat-label">Players</span></div>
-                <div class="stat"><span class="stat-value"><?= TICKET_PRICE ?></span><span class="stat-label">Per Ticket</span></div>
+                <div class="stat"><span class="stat-value"><?= TICKET_CHIPS ?></span><span class="stat-label">Chips / Ticket</span></div>
             </div>
             <div class="payouts">
                 <div class="payout"><span class="place gold">1st</span><span class="amount" id="payout1">0</span></div>
@@ -646,7 +457,7 @@ header h1 {
 
     <div class="card buy-section">
         <h3>🎫 Buy Tickets</h3>
-        <p class="buy-hint">Each ticket costs <?= TICKET_PRICE ?> credits. More tickets = better odds!</p>
+        <p class="buy-hint">Each ticket costs <?= TICKET_CHIPS ?> chips (<?= htmlspecialchars(eg_fmt(TICKET_CHIPS * EG_CHIP_M)) ?> EVOTE). More tickets = better odds!</p>
         <div class="buy-controls">
             <div class="quantity-selector">
                 <button class="qty-btn" data-qty="1">1</button>
@@ -660,7 +471,7 @@ header h1 {
                 <input type="number" id="ticketQty" value="50" min="1" max="1000">
                 <span>tickets</span>
             </div>
-            <div class="buy-cost">Cost: <span id="totalCost"><?= TICKET_PRICE * 50 ?></span> credits</div>
+            <div class="buy-cost">Cost: <span id="totalCost"><?= TICKET_CHIPS * 50 ?></span> chips</div>
             <button class="btn btn-buy" id="buyBtn">🎫 Buy Tickets</button>
         </div>
     </div>
@@ -673,46 +484,35 @@ header h1 {
     <div class="card how-it-works">
         <h3>How It Works</h3>
         <ul>
-            <li>🎫 Buy tickets with credits (<?= TICKET_PRICE ?> each)</li>
-            <li>📈 More tickets = higher chance of winning</li>
-            <li>⏰ Draw happens when countdown reaches zero</li>
-            <li>🏆 3 random winners: 50% / 30% / 20% of pot</li>
-            <li>🏦 10% house fee on purchases</li>
+            <li>💰 Deposit EVOTE in the wallet (or play with practice chips<?= EG_PRACTICE ? '' : ' - switched off here' ?>)</li>
+            <li>🎫 Buy tickets (<?= TICKET_CHIPS ?> chips each) - more tickets = higher chance of winning</li>
+            <li>⏰ The draw runs automatically when the countdown reaches zero</li>
+            <li>🏆 3 winning tickets: <?= PRIZE_PCT[1] ?>% / <?= PRIZE_PCT[2] ?>% / <?= PRIZE_PCT[3] ?>% of the pot, paid straight to your balance</li>
+            <li>🔁 Prizes that can't be awarded (fewer than 3 tickets) roll over into the next pot</li>
+            <li>🏦 <?= HOUSE_FEE_PCT ?>% house fee on ticket sales · real and practice pots are separate</li>
+            <li>🔍 Provably fair: check any finished draw below</li>
         </ul>
     </div>
 
-    <div class="card admin-panel" id="adminPanel">
-        <h3>🔐 Admin Panel <span class="status-badge" id="adminStatus">Not logged in</span></h3>
-        <div id="adminLoginArea">
-            <div class="admin-login-form">
-                <input type="password" id="adminPassword" placeholder="Admin password">
-                <button class="btn btn-login" id="adminLoginBtn">Login</button>
-            </div>
-            <p class="hint">Default password: <code>admin</code> — change via CLI: <code>php lottery.php set-admin &lt;newpass&gt;</code></p>
+    <div class="card fair-panel" id="fairPanel">
+        <h3>🔍 Provably Fair Draws</h3>
+        <p class="hint">Each round's secret seed is fixed when the round opens - here is its fingerprint (SHA-256) for the current round:</p>
+        <p class="mono" id="seedHash"><?= htmlspecialchars($st['draw']['seed_hash']) ?></p>
+        <p class="hint" style="margin-top:8px">When the round ends, the winners are drawn from HMAC-SHA256(seed, "tickets hash : draw number : block").
+           The tickets hash covers every ticket plus a random value from each buyer's browser. After the draw the seed is published,
+           so anyone can re-check it - this browser does it for you:</p>
+        <div class="admin-controls" style="margin-top:10px">
+            <input type="number" id="verifyId" min="1" placeholder="draw #" style="width:110px;padding:8px;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:#fff" value="<?= $st['last_draw'] ?: '' ?>">
+            <button class="btn btn-login" id="verifyBtn">Verify draw</button>
         </div>
-        <div id="adminControlsArea" style="display:none;">
-            <div class="admin-controls">
-                <button class="btn btn-admin" id="drawBtn">🎲 Trigger Draw</button>
-                <button class="btn btn-login" id="adminLogoutBtn">Logout</button>
-            </div>
-        </div>
+        <div id="verifyOut" class="hint" style="margin-top:10px"></div>
+        <p class="hint" style="margin-top:10px">Site admin: <a href="?admin" style="color:#a5b4fc">?admin</a></p>
     </div>
 
     <div id="notification" class="notification hidden"></div>
 </div>
 
 <!-- Modals -->
-<div class="modal-overlay" id="drawModal">
-    <div class="modal">
-        <h3>🎲 Confirm Draw</h3>
-        <p>Trigger the draw now? This cannot be undone.</p>
-        <div class="modal-buttons">
-            <button class="btn btn-cancel" id="cancelDrawBtn">Cancel</button>
-            <button class="btn btn-admin" id="confirmDrawBtn">Trigger Draw</button>
-        </div>
-    </div>
-</div>
-
 <div class="modal-overlay" id="nameModal">
     <div class="modal">
         <h3>✏️ Change Name</h3>
@@ -730,8 +530,8 @@ const API = location.pathname;
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 
-let myTokenId = <?= (int)$token['id'] ?>;
 let secondsLeft = 0;
+const TICKET = <?= TICKET_CHIPS ?>;
 let lastSync = Date.now();
 
 function notify(msg, type = 'success') {
@@ -741,17 +541,13 @@ function notify(msg, type = 'success') {
     setTimeout(() => n.classList.add('hidden'), 3500);
 }
 
-async function api(action, data = {}, method = 'GET') {
+async function api(action, data = {}) {
     try {
-        if (method === 'GET') {
-            const r = await fetch(API + '?' + new URLSearchParams({ action, ...data }), { cache: 'no-store' });
-            return await r.json();
-        }
-        const fd = new FormData();
-        fd.append('action', action);
-        for (const [k, v] of Object.entries(data)) fd.append(k, v);
-        const r = await fetch(API, { method: 'POST', body: fd, cache: 'no-store' });
-        return await r.json();
+        const r = await fetch(API + '?action=' + encodeURIComponent(action), { method: 'POST', cache: 'no-store', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+        const j = await r.json();
+        if (j.ok === false && !j.error) j.error = j.err;
+        return j;
     } catch (e) {
         console.error('API error:', e);
         return { success: false, error: 'Network error' };
@@ -790,7 +586,6 @@ async function refreshStatus() {
     const d = await api('status');
     if (!d.success) return;
 
-    myTokenId = d.me.id;
     lastSync = Date.now();
     secondsLeft = d.draw.seconds_left;
 
@@ -798,6 +593,10 @@ async function refreshStatus() {
     $('#balance').textContent = d.me.balance.toLocaleString();
     $('#drawId').textContent = d.draw.id;
     $('#pot').textContent = d.draw.pot.toLocaleString();
+    $('#potLabel').textContent = 'Current Pot (chips' + (d.mode === 'real' ? ' = ' + d.draw.pot_weight + ' EVOTE' : '') + ')';
+    $('#balWeight').textContent = d.mode === 'practice' ? "play money - can't be cashed out" : '= ' + d.me.balance_weight + ' EVOTE · 1 chip = ' + d.chip + ' weight';
+    $('#seedHash').textContent = d.draw.seed_hash;
+    if (!$('#verifyId').value && d.last_draw) $('#verifyId').value = d.last_draw;
     $('#totalTickets').textContent = d.draw.total_tickets.toLocaleString();
     $('#playerCount').textContent = d.player_count;
     $('#myTickets').textContent = d.my_tickets;
@@ -808,24 +607,11 @@ async function refreshStatus() {
 
     updateTimerDisplay();
 
-    // Admin UI
-    if (d.is_admin) {
-        $('#adminLoginArea').style.display = 'none';
-        $('#adminControlsArea').style.display = 'block';
-        $('#adminStatus').textContent = 'Logged in';
-        $('#adminStatus').className = 'status-badge admin';
-    } else {
-        $('#adminLoginArea').style.display = 'block';
-        $('#adminControlsArea').style.display = 'none';
-        $('#adminStatus').textContent = 'Not logged in';
-        $('#adminStatus').className = 'status-badge user';
-    }
-
     // Players list
     if (d.players && d.players.length > 0) {
         const total = d.draw.total_tickets;
         $('#playersList').innerHTML = d.players.map((p, i) => {
-            const isMe = p.token_id == myTokenId;
+            const isMe = p.me;
             const odds = total > 0 ? ((p.ticket_count / total) * 100).toFixed(2) : '0.00';
             return `<div class="player-row ${isMe ? 'me' : ''}">
                 <span class="player-rank">#${i + 1}</span>
@@ -845,7 +631,7 @@ async function refreshStatus() {
             const lbl = w.place == 1 ? '1st' : w.place == 2 ? '2nd' : '3rd';
             return `<div class="winner-row">
                 <span class="winner-place ${cls}">${lbl}</span>
-                <span class="winner-name">${escapeHtml(w.name)}</span>
+                <span class="winner-name">${escapeHtml(w.name)}${w.me ? ' (you)' : ''} <small style="opacity:.6">draw #${w.draw_id}</small></span>
                 <span class="winner-ticket">#${w.ticket_number}</span>
                 <span class="winner-amount">+${Number(w.amount).toLocaleString()}</span>
             </div>`;
@@ -869,7 +655,7 @@ async function loadMyTickets() {
 
 function updateCost() {
     const qty = parseInt($('#ticketQty').value) || 0;
-    $('#totalCost').textContent = (qty * <?= TICKET_PRICE ?>).toLocaleString();
+    $('#totalCost').textContent = (qty * TICKET).toLocaleString();
 }
 
 // Timer tick
@@ -904,15 +690,11 @@ $('#buyBtn').addEventListener('click', async () => {
     btn.disabled = true;
     btn.innerHTML = '<span class="spin">⏳</span>';
     try {
-        const d = await api('buy', { quantity: qty }, 'POST');
+        // a random value from this browser goes into the tickets hash the draw is based on
+        const ent = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+        const d = await api('buy', { quantity: qty, entropy: ent });
         if (d.success) {
-            notify(`Bought ${d.tickets_bought} tickets for ${d.cost} credits!`);
-            // Optimistic update
-            $('#balance').textContent = d.balance.toLocaleString();
-            $('#myTickets').textContent = d.my_tickets;
-            $('#myOdds').textContent = d.odds + '%';
-            $('#pot').textContent = d.pot.toLocaleString();
-            $('#totalTickets').textContent = d.total_tickets.toLocaleString();
+            notify(`Bought ${d.tickets_bought} tickets (#${d.first}-#${d.last}) for ${d.cost} chips!`);
             // Full refresh to get players list
             await Promise.all([refreshStatus(), loadMyTickets()]);
         } else {
@@ -922,17 +704,15 @@ $('#buyBtn').addEventListener('click', async () => {
     finally { btn.disabled = false; btn.textContent = '🎫 Buy Tickets'; }
 });
 
-// Claim free
-$('#claimBtn').addEventListener('click', async () => {
+// Claim practice chips (shared wallet faucet)
+if ($('#claimBtn')) $('#claimBtn').addEventListener('click', async () => {
     const btn = $('#claimBtn');
     btn.disabled = true;
-    const d = await api('claim_free', {}, 'POST');
-    if (d.success) {
-        notify(d.message);
-        $('#balance').textContent = d.balance.toLocaleString();
-    } else {
-        notify(d.error || 'Failed', 'error');
-    }
+    try {
+        const r = await EG.api('claim');
+        notify(`+${r.chips} practice chips!` + ($('#modeBtn').classList.contains('practice') ? '' : ' Switch to practice chips in the wallet to use them.'));
+        await refreshStatus();
+    } catch (e) { notify(e.message, 'error'); }
     btn.disabled = false;
 });
 
@@ -945,7 +725,7 @@ $('#cancelNameBtn').addEventListener('click', () => $('#nameModal').classList.re
 $('#saveNameBtn').addEventListener('click', async () => {
     const name = $('#nameInput').value.trim();
     if (!name) return notify('Name cannot be empty', 'error');
-    const d = await api('set_name', { name }, 'POST');
+    const d = await api('set_name', { name });
     if (d.success) {
         notify('Name updated!');
         $('#nameModal').classList.remove('active');
@@ -953,52 +733,38 @@ $('#saveNameBtn').addEventListener('click', async () => {
     } else notify(d.error, 'error');
 });
 
-// Admin login
-$('#adminLoginBtn').addEventListener('click', async () => {
-    const pass = $('#adminPassword').value;
-    if (!pass) return notify('Enter password', 'error');
-    const d = await api('login_admin', { password: pass }, 'POST');
-    if (d.success) {
-        notify('Logged in as admin!');
-        $('#adminPassword').value = '';
-        await refreshStatus();
-    } else {
-        notify(d.error || 'Login failed', 'error');
-    }
-});
+// Mode badge + wallet button open the EVOTE wallet drawer
+$('#modeBtn').addEventListener('click', () => window.EGPanel && EGPanel.open());
+$('#walletBtn').addEventListener('click', () => window.EGPanel && EGPanel.open());
 
-$('#adminLogoutBtn').addEventListener('click', async () => {
-    await api('logout_admin', {}, 'POST');
-    notify('Logged out');
-    await refreshStatus();
-});
-
-// Draw
-$('#drawBtn').addEventListener('click', () => {
-    if (secondsLeft > 0) return notify('Countdown not finished!', 'error');
-    $('#drawModal').classList.add('active');
-});
-$('#cancelDrawBtn').addEventListener('click', () => $('#drawModal').classList.remove('active'));
-$('#confirmDrawBtn').addEventListener('click', async () => {
-    $('#drawModal').classList.remove('active');
-    const btn = $('#drawBtn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spin">🎲</span>';
-    const d = await api('draw', {}, 'POST');
-    if (d.success) {
-        const msg = d.winners.map(w => `${w.place}${['','st','nd','rd'][w.place]}: ${w.name} (+${w.amount})`).join(' | ');
-        notify('🎉 Draw complete! ' + msg);
-        setTimeout(() => Promise.all([refreshStatus(), loadMyTickets()]), 500);
-    } else {
-        notify(d.error || 'Draw failed', 'error');
-    }
-    btn.disabled = false;
-    btn.textContent = '🎲 Trigger Draw';
+// Verify a finished draw in this browser: seed -> hash, tickets -> tickets hash, re-draw the 3 winners
+$('#verifyBtn').addEventListener('click', async () => {
+    const out = $('#verifyOut');
+    const id = parseInt($('#verifyId').value, 10);
+    if (!id) return notify('Enter a draw number', 'error');
+    out.textContent = 'checking...';
+    const r = await api('draw_info', { id });
+    if (!r.success) { out.innerHTML = `<span class="bad">${escapeHtml(r.error || 'not found')}</span>`; return; }
+    const d = r.draw;
+    const seedOk = await EG.sha256hex(d.seed) === d.seed_hash;
+    const th = await EG.sha256hex(d.tickets.map(t => t[0] + ':' + t[1]).join('\n'));
+    const thOk = th === d.tickets_hash;
+    const ns = []; for (let i = 0; i < Math.min(3, d.tickets.length); i++) ns.push(d.tickets.length - i);
+    const idx = await EG.redraw(d.seed, d.tickets_hash, d.id, ns);
+    const left = d.tickets.map(t => t[0]); const picked = idx.map(i => left.splice(i, 1)[0]);
+    const want = d.winners.map(w => w.number);
+    const winOk = JSON.stringify(picked) === JSON.stringify(want);
+    out.innerHTML = (seedOk && thOk && winOk
+        ? `<span class="ok">✓ Draw #${d.id} (${d.mode}) checks out:</span> the seed matches the fingerprint shown before the draw, the ${d.tickets.length} tickets match the tickets hash, and re-drawing gives the same winners`
+        : `<span class="bad">✗ Draw #${d.id} does NOT check out</span> (seed ${seedOk ? 'ok' : 'WRONG'}, tickets ${thOk ? 'ok' : 'WRONG'}, winners ${winOk ? 'ok' : 'WRONG'})`)
+        + `<br>winning tickets: ${picked.length ? picked.map((n, i) => ['1st', '2nd', '3rd'][i] + ' #' + n).join(' · ') : 'none (no tickets) - pot rolled over'}`
+        + `<br><span class="mono">seed ${escapeHtml(d.seed)}</span>`;
 });
 
 // Init
 refreshStatus();
 loadMyTickets();
 </script>
+<?= eg_panel('EVOTE WALLET', false, false) ?>
 </body>
 </html>

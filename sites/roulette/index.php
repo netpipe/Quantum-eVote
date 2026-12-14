@@ -1,16 +1,29 @@
 <?php
 declare(strict_types=1);
 /* ============================================================
-   THE BRASS WHEEL — single-file roulette saloon
-   European single-zero · SQLite · faucet · anonymous tokens
+   THE BRASS WHEEL — roulette saloon for EVOTE coins
+   European single-zero · real EVOTE balance + optional practice chips
+   provably fair spins · per-site bankroll · admin at ?admin
+   Needs evote-games.php in the same folder (the shared EVOTE wallet layer).
    ============================================================ */
+
+/* ---------------- EVOTE settings ---------------- */
+const EG_GAME              = 'roulette';
+const EG_TITLE             = 'The Brass Wheel';
+const EVOTE_URL            = 'http://127.0.0.1/evote/index.php';   // server-side URL of the EVOTE index.php
+const EG_DATA_DIR          = __DIR__ . '/roulette-data';           // best: a folder outside the web root
+const EG_CHIP_M            = 100;     // milli-weight per chip: 100 = 1 chip is 0.1 EVOTE weight
+const EG_PRACTICE          = true;    // practice chips (free faucet, play money, never cashable): true / false
+const EG_PRACTICE_START    = 100;     // practice chips a new player starts with
+const EG_PRACTICE_CLAIM    = 250;     // practice chips per faucet claim
+const EG_PRACTICE_COOLDOWN = 600;     // seconds between faucet claims
+const EG_RETURN_IDLE_DAYS  = 30;      // real balances idle this many days go back to the player's deposit address (0 = off; cron: php index.php return-idle)
+require __DIR__ . '/evote-games.php';
+eg_route();                           // wallet API (?eg=...) and admin page (?admin)
+
 session_start();
 
 /* ---------------- config knobs ---------------- */
-const DB_FILE         = __DIR__ . '/brass-wheel.sqlite';
-const START_CREDITS   = 100;
-const FAUCET_AMOUNT   = 250;
-const FAUCET_COOLDOWN = 600;
 const SPOT_MAX        = 500;   // max chips on one spot
 const TOTAL_MAX       = 1000;  // max chips per spin
 const NAME_MAX        = 18;
@@ -120,10 +133,7 @@ function load_user(PDO $pdo, string $token): ?array {
 
 /* ---------------- main logic (guarded) ---------------- */
 try {
-    $pdo = new PDO('sqlite:' . DB_FILE);
-    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    try { $pdo->exec('PRAGMA journal_mode = WAL'); } catch (Throwable $ignored) {}
-    try { $pdo->exec('PRAGMA busy_timeout = 5000');  } catch (Throwable $ignored) {}
+    $pdo = eg_db();        // one database (in EG_DATA_DIR) for the wallet layer and the game
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,59 +152,55 @@ try {
     $pdo->exec("CREATE TABLE IF NOT EXISTS rounds (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'real',
         bet INTEGER NOT NULL,
         payout INTEGER NOT NULL,
         result INTEGER NOT NULL,
         created_at INTEGER NOT NULL
     )");
 
-    /* ---- browser token / identity ---- */
-    $token = $_COOKIE['ba_tok'] ?? null;
-    if (!$token || !preg_match('/^[0-9A-F]{8}$/', $token)) {
-        $token = strtoupper(bin2hex(random_bytes(4)));
-        setcookie('ba_tok', $token, [
-            'expires' => time() + 86400 * 365 * 5, 'path' => '/',
-            'samesite' => 'Lax', 'httponly' => true,
-            'secure' => !empty($_SERVER['HTTPS']),
-        ]);
-    }
+    /* ---- identity: the EVOTE wallet layer's player (160-bit play key in an http-only cookie) ---- */
+    $player = eg_player(true);
+    $token  = $player['id'];                       // users.token = the player's id (a hash of the play key)
     $user = load_user($pdo, $token);
     $isNew = false;
     if (!$user) {
         $pdo->prepare('INSERT INTO users (token,name,credits,created_at) VALUES (?,?,?,?)')
-            ->execute([$token, random_name($pdo), START_CREDITS, time()]);
+            ->execute([$token, random_name($pdo), 0, time()]);
         $user  = load_user($pdo, $token);
         $isNew = true;
     }
     $uid = (int)$user['id'];
-    $tokenDisplay = sprintf('BW-%s-%s', substr($token, 0, 4), substr($token, 4));
+    $tokenDisplay = 'BW-' . strtoupper(substr($token, 0, 4) . '-' . substr($token, 4, 4));
+    $mode  = eg_mode();                            // 'real' = EVOTE balance, 'practice' = free chips
+    $ready = eg_ready();
 
     if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
     $csrf = $_SESSION['csrf'];
 
-    /* ---- actions ---- */
-    $flash = null;
-    $sound = '';
-    $creditsBefore = (int)$user['credits'];
+    /* ---- actions (post / redirect / get: a refresh never repeats a spin) ---- */
+    $flash = $_SESSION['flash'] ?? null; unset($_SESSION['flash']);
+    $animate = !empty($_SESSION['animate']); unset($_SESSION['animate']);
+    $creditsBefore = isset($_SESSION['purse_before']) ? (int)$_SESSION['purse_before'] : eg_chips(eg_balance($player, $mode));
+    unset($_SESSION['purse_before']);
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $_SESSION['purse_before'] = eg_chips(eg_balance($player, $mode));
         if (!hash_equals($csrf, (string)($_POST['csrf'] ?? ''))) {
             $flash = ['err', 'Session expired — refresh and try again.'];
         } else {
             switch ($_POST['action'] ?? '') {
 
-                case 'claim': {
-                    $now = time();
-                    $st  = $pdo->prepare('UPDATE users SET credits = credits + ?, last_claim = ? WHERE id = ? AND last_claim <= ?');
-                    $st->execute([FAUCET_AMOUNT, $now, $uid, $now - FAUCET_COOLDOWN]);
-                    if ($st->rowCount()) {
+                case 'claim': {                       // practice chips only (never cashable)
+                    if (!EG_PRACTICE) { $flash = ['err', 'Practice chips are switched off at this saloon.']; break; }
+                    $got = eg_lock(fn() => eg_practice_claim());
+                    if ($got) {
                         $flavor = ['Fresh chips, hot off the press.', 'The barkeep slides you a stack.', 'Found under a stool. Lucky you.', 'House money — spend it loud.'];
-                        $flash = ['ok', '+' . FAUCET_AMOUNT . ' chips claimed. ' . $flavor[array_rand($flavor)]];
-                        $sound = 'claim';
+                        $flash = ['ok', '+' . $got . ' practice chips claimed. ' . $flavor[array_rand($flavor)]];
+                        if ($mode !== 'practice') { eg_set_mode('practice'); $flash[1] .= ' Switched you to practice chips.'; }
                     } else {
                         $flash = ['err', 'Faucet is still dripping — come back shortly.'];
                     }
-                    $user = load_user($pdo, $token);
                     break;
                 }
 
@@ -227,19 +233,30 @@ try {
                     if ($total < 1)            { $flash = ['err', 'Place at least one chip before you spin.']; break; }
                     if ($total > TOTAL_MAX)    { $flash = ['err', 'Table limit is ' . TOTAL_MAX . ' chips a spin.']; break; }
 
-                    $st = $pdo->prepare('UPDATE users SET credits = credits - ?, wagered = wagered + ? WHERE id = ? AND credits >= ?');
-                    $st->execute([$total, $total, $uid, $total]);
-                    if (!$st->rowCount()) {
-                        $flash = ['err', 'Not enough chips — the faucet is right there, partner.'];
+                    // worst case for the house: the pocket that pays these bets the most
+                    $worst = 0;
+                    for ($k = 0; $k <= 36; $k++) {
+                        $ret = 0; foreach ($okBets as $spot => $amt) $ret += $amt * spot_return($spot, $k);
+                        $worst = max($worst, $ret);
+                    }
+                    try {
+                        $res = eg_play($mode, $total * EG_CHIP_M, $worst * EG_CHIP_M, function (EgFair $f) use ($okBets): array {
+                            $n = $f->int(37);                         // provably fair pocket 0-36
+                            $chips = 0;
+                            foreach ($okBets as $spot => $amt) $chips += $amt * spot_return($spot, $n);
+                            return ['payout' => $chips * EG_CHIP_M, 'result' => 'pocket ' . $n, 'n' => $n, 'chips' => $chips];
+                        });
+                    } catch (EgError $ex) {
+                        $msg = $ex->getMessage();
+                        if ($mode === 'practice' && str_starts_with($msg, 'not enough')) $msg = 'Not enough practice chips — the faucet is right there, partner.';
+                        $flash = ['err', ucfirst($msg) . '.'];
                         break;
                     }
-
-                    $n = random_int(0, 36);
-                    $payout = 0; $hits = []; $winSpots = []; $bestMult = 0; $bestLabel = '';
+                    $n = $res['n']; $payout = $res['chips'];
+                    $hits = []; $winSpots = []; $bestMult = 0; $bestLabel = '';
                     foreach ($okBets as $spot => $amt) {
                         $m = spot_return($spot, $n);
                         if ($m > 0) {
-                            $payout += $amt * $m;
                             $winSpots[] = $spot;
                             $hits[] = ($spot === 'n' . $n ? '№' . $n : spot_label($spot)) . ' ×' . $m;
                             if ($m > $bestMult) { $bestMult = $m; $bestLabel = $spot === 'n' . $n ? 'Straight №' . $n : spot_label($spot); }
@@ -250,34 +267,49 @@ try {
                     $uBestMult = (int)$user['best_mult']; $uBestHand = $user['best_hand'];
                     if ($bestMult > $uBestMult) { $uBestMult = $bestMult; $uBestHand = $bestLabel ?: '—'; }
 
-                    $pdo->prepare('UPDATE users SET credits = credits + ?, hands = hands + 1, returned = returned + ?, best_win = ?, best_mult = ?, best_hand = ? WHERE id = ?')
-                        ->execute([$payout, $payout, $bestWin, $uBestMult, $uBestHand, $uid]);
-                    $pdo->prepare('INSERT INTO rounds (user_id, bet, payout, result, created_at) VALUES (?,?,?,?,?)')
-                        ->execute([$uid, $total, $payout, $n, time()]);
+                    $pdo->prepare('UPDATE users SET hands = hands + 1, best_win = ?, best_mult = ?, best_hand = ? WHERE id = ?')
+                        ->execute([$bestWin, $uBestMult, $uBestHand, $uid]);
+                    $pdo->prepare('INSERT INTO rounds (user_id, mode, bet, payout, result, created_at) VALUES (?,?,?,?,?,?)')
+                        ->execute([$uid, $mode, $total, $payout, $n, time()]);
 
                     $_SESSION['last_spin'] = [
-                        'n' => $n, 'bet' => $total, 'payout' => $payout,
-                        'hits' => $hits, 'winSpots' => $winSpots,
+                        'n' => $n, 'bet' => $total, 'payout' => $payout, 'mode' => $mode,
+                        'hits' => $hits, 'winSpots' => $winSpots, 'nonce' => $res['nonce'],
                     ];
-                    $user  = load_user($pdo, $token);
-                    $sound = $payout > 0 ? ($payout >= $total * 5 ? 'bigwin' : 'win') : 'lose';
+                    $_SESSION['animate'] = 1;
                     break;
                 }
             }
         }
+        $_SESSION['flash'] = $flash;
+        header('Location: ' . strtok((string)($_SERVER['REQUEST_URI'] ?? '/'), '?'), true, 303);
+        exit;
     }
-    if ($isNew) $flash = ['ok', "Welcome in, {$user['name']} — " . START_CREDITS . ' chips on the house.'];
+    if ($isNew) $flash = ['ok', "Welcome in, {$user['name']}" . (EG_PRACTICE ? ' — ' . EG_PRACTICE_START . ' practice chips on the house.' : '.')
+                              . ($ready ? ' Deposit EVOTE in the wallet (bottom left) to play for real.' : '')];
+    if (!$flash && $mode === 'real' && !$ready) $flash = ['err', 'Real-EVOTE play isn\'t set up on this table yet' . (EG_PRACTICE ? ' — open the wallet and switch to practice chips.' : '.')];
 
     /* ---- view state ---- */
+    $player  = eg_player();
+    $purse   = eg_chips(eg_balance($player, $mode));     // chips in the current mode
     $spin    = $_SESSION['last_spin'] ?? null;
-    $net     = (int)$user['returned'] - (int)$user['wagered'];
-    $broke   = (int)$user['credits'] < 1;
-    $wait    = max(0, (int)$user['last_claim'] + FAUCET_COOLDOWN - time());
-    $nextTs  = (int)$user['last_claim'] + FAUCET_COOLDOWN;
+    $my      = $pdo->prepare('SELECT COUNT(*) n, COALESCE(SUM(payout - bet),0) net FROM rounds WHERE user_id = ? AND mode = ?');
+    $my->execute([$uid, $mode]); $myStats = $my->fetch(PDO::FETCH_ASSOC);
+    $net     = (int)$myStats['net'];
+    $broke   = $purse < 1;
+    $wait    = eg_claim_wait($player);
+    $nextTs  = (int)$player['last_claim'] + EG_PRACTICE_COOLDOWN;
+    $modeLbl = $mode === 'practice' ? 'PRACTICE CHIPS' : 'REAL EVOTE';
 
-    $winners = $pdo->query("SELECT id,name,hands,(returned-wagered) AS net FROM users WHERE hands>0 AND (returned-wagered)>0 ORDER BY net DESC, best_mult DESC LIMIT 6")->fetchAll(PDO::FETCH_ASSOC);
-    $losers  = $pdo->query("SELECT id,name,hands,(returned-wagered) AS net FROM users WHERE hands>0 AND (returned-wagered)<0 ORDER BY net ASC LIMIT 6")->fetchAll(PDO::FETCH_ASSOC);
-    $chatter = $pdo->query("SELECT r.bet, r.payout, r.result, u.name FROM rounds r JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 8")->fetchAll(PDO::FETCH_ASSOC);
+    $board = fn(string $cmp, string $ord) => (function () use ($pdo, $mode, $cmp, $ord) {
+        $q = $pdo->prepare("SELECT u.id, u.name, COUNT(*) AS hands, SUM(r.payout - r.bet) AS net FROM rounds r JOIN users u ON u.id = r.user_id
+                            WHERE r.mode = ? GROUP BY u.id HAVING net $cmp 0 ORDER BY net $ord LIMIT 6");
+        $q->execute([$mode]); return $q->fetchAll(PDO::FETCH_ASSOC);
+    })();
+    $winners = $board('>', 'DESC');
+    $losers  = $board('<', 'ASC');
+    $ch = $pdo->prepare("SELECT r.bet, r.payout, r.result, u.name FROM rounds r JOIN users u ON u.id = r.user_id WHERE r.mode = ? ORDER BY r.id DESC LIMIT 8");
+    $ch->execute([$mode]); $chatter = $ch->fetchAll(PDO::FETCH_ASSOC);
     $myNums  = $pdo->prepare("SELECT result FROM rounds WHERE user_id = ? ORDER BY id DESC LIMIT 12");
     $myNums->execute([$uid]);
     $myNums  = $myNums->fetchAll(PDO::FETCH_COLUMN);
@@ -341,7 +373,8 @@ body::after{
 
 /* flash toast */
 .flash{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;padding:10px 24px;border-radius:10px;
-  font:600 .95rem Oswald;letter-spacing:.08em;animation:flashfade 4.4s forwards;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+  font:600 .95rem Oswald;letter-spacing:.08em;animation:flashfade 4.4s forwards;box-shadow:0 12px 30px rgba(0,0,0,.5);
+  pointer-events:none}   /* it fades out but stays in place - never block the buttons underneath */
 .flash.ok{background:#1d3a29;color:#8fe6ae;border:1px solid #2e6b46}
 .flash.err{background:#3a1d1d;color:#ff9d94;border:1px solid #6b2e2e}
 @keyframes flashfade{0%{opacity:0;transform:translate(-50%,-10px)}8%{opacity:1;transform:translate(-50%,0)}82%{opacity:1}100%{opacity:0}}
@@ -552,13 +585,20 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
   .dozensrow,.evensrow{margin-left:40px}
   .evensrow{grid-template-columns:repeat(3,1fr)}
 }
+.modebtn{font:600 .7rem/1 sans-serif;letter-spacing:.12em;padding:5px 9px;border-radius:999px;cursor:pointer;
+  border:1px solid var(--gold);background:rgba(230,182,79,.15);color:var(--gold2)}
+.modebtn.practice{border-color:#6f8f6f;background:rgba(80,140,90,.15);color:#a9d6a9}
+.walletbtn{font:700 .68rem/1 sans-serif;letter-spacing:.12em;padding:7px 10px;border-radius:8px;cursor:pointer;margin-left:8px;
+  border:1px solid #8a5f1d;background:linear-gradient(#ffd97a,#e0a83c);color:#3a2408}
+.pursew{display:block;font:500 .62rem/1 sans-serif;letter-spacing:.1em;color:var(--dim);margin-top:2px}
+.eg-root{--eg-bg:#140d07;--eg-panel:#22150a;--eg-line:#4b3419;--eg-ink:#f4ead3;--eg-mut:#a3916c;--eg-accent:#e6b64f;--eg-btn:#3a2410;--eg-input:#0f0904}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
-<body data-spun="<?= $spin ? 1 : 0 ?>" data-result="<?= $spin ? $spin['n'] : '' ?>"
+<body data-spun="<?= ($spin && $animate) ? 1 : 0 ?>" data-result="<?= $spin ? $spin['n'] : '' ?>"
       data-big="<?= ($spin && $spinNet > 0 && $spin['payout'] >= $spin['bet'] * 5) ? 1 : 0 ?>"
       data-outcome="<?= $spin ? ($spinNet > 0 ? 'win' : ($spinNet < 0 ? 'lose' : 'even')) : 'none' ?>"
-      data-spotmax="<?= SPOT_MAX ?>" data-totalmax="<?= TOTAL_MAX ?>" data-purse="<?= (int)$user['credits'] ?>">
+      data-spotmax="<?= SPOT_MAX ?>" data-totalmax="<?= TOTAL_MAX ?>" data-purse="<?= $purse ?>">
 
 <div class="ambient" aria-hidden="true">
   <i class="fs s1">◉</i><i class="fs s2">♦</i><i class="fs s3">♠</i><i class="fs s4">◉</i>
@@ -570,7 +610,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
 
   <div class="topbar">
     <div class="who">
-      <span class="token" title="Your anonymous browser identity — clear cookies and you're a stranger again."><?= e($tokenDisplay) ?></span>
+      <span class="token" title="Your table id. Your balance belongs to a recovery key - open the EVOTE wallet (bottom left) to save it."><?= e($tokenDisplay) ?></span>
       <span class="pname" id="pname"><?= e($user['name']) ?></span>
       <button class="iconbtn" id="editName" title="Change your name" type="button">✎</button>
       <form id="renameForm" class="hide" method="post">
@@ -581,13 +621,16 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
       </form>
     </div>
     <div class="stats">
-      SPINS <b><?= number_format((int)$user['hands']) ?></b> &nbsp;·&nbsp;
+      <button type="button" class="modebtn <?= $mode ?>" id="modeBtn" title="Real EVOTE or practice chips - change it in the wallet"><?= $modeLbl ?></button> &nbsp;
+      SPINS <b><?= number_format((int)$myStats['n']) ?></b> &nbsp;·&nbsp;
       NET <b class="<?= $net >= 0 ? 'up' : 'dn' ?>"><?= ($net >= 0 ? '+' : '−') . number_format(abs($net)) ?></b> &nbsp;·&nbsp;
       BEST HIT <b><?= e($user['best_hand']) ?></b>
     </div>
     <div class="purse">
       <span class="chipicon" aria-hidden="true"></span>
-      <b id="credits" data-from="<?= $creditsBefore ?>" data-to="<?= (int)$user['credits'] ?>"><?= number_format((int)$user['credits']) ?></b>
+      <b id="credits" data-from="<?= $creditsBefore ?>" data-to="<?= $purse ?>"><?= number_format($purse) ?></b>
+      <small class="pursew"><?= $mode === 'practice' ? 'practice' : '= ' . e(eg_fmt($purse * EG_CHIP_M)) . ' EVOTE' ?></small>
+      <button class="walletbtn" id="walletBtn" title="Deposit, cash out, recovery key, provably fair" type="button">◈ WALLET</button>
       <button class="iconbtn" id="muteBtn" title="Toggle sound" type="button">🔊</button>
     </div>
   </div>
@@ -624,7 +667,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
                 <div class="reslines">
                   <b><?= e($headline) ?></b>
                   <span class="netline <?= $spinNet > 0 ? 'up' : ($spinNet < 0 ? 'dn' : 'ev') ?>">
-                    <?= ($spinNet >= 0 ? '+' : '−') . number_format(abs($spinNet)) ?> CHIPS
+                    <?= ($spinNet >= 0 ? '+' : '−') . number_format(abs($spinNet)) ?> <?= ($spin['mode'] ?? 'real') === 'practice' ? 'PRACTICE CHIPS' : 'CHIPS' ?>
                     <small style="color:var(--dim)">· staked <?= number_format($spin['bet']) ?> · returned <?= number_format($spin['payout']) ?></small>
                   </span>
                   <span class="hits"><?= $spin['hits'] ? 'HITS: ' . e(implode(' · ', $spin['hits'])) : 'no bets hit the pocket' ?></span>
@@ -694,7 +737,8 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
             <input type="hidden" name="bets" id="betsInput" value="">
             <button type="submit" class="btn-spin" id="spinBtn" disabled>SPIN</button>
           </form>
-          <p class="hintline">left-click a spot to add a chip · right-click to take one off · winning spots glow after the spin<?php if ($broke): ?> · <b style="color:#ff9d94">you're felted — hit the faucet</b><?php endif; ?></p>
+          <p class="hintline">left-click a spot to add a chip · right-click to take one off · winning spots glow after the spin<?php if ($broke): ?> · <b style="color:#ff9d94"><?= $mode === 'practice' ? "you're felted — hit the faucet" : 'deposit EVOTE in the wallet (bottom left)' . (EG_PRACTICE ? ' or switch to practice chips' : '') ?></b><?php endif; ?>
+            · 1 chip = <?= e(eg_chip_weight()) ?> EVOTE · provably fair: check every spin in the wallet</p>
         </div>
 
       </div>
@@ -704,9 +748,10 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
     <!-- ================= RAIL ================= -->
     <aside class="rail">
 
+      <?php if (EG_PRACTICE): ?>
       <div class="panel faucet <?= $wait === 0 ? 'ready' : '' ?>" id="faucet" data-next="<?= $nextTs ?>">
-        <h3>FREE CHIP FAUCET</h3>
-        <div class="famount">+<?= FAUCET_AMOUNT ?></div>
+        <h3>PRACTICE CHIP FAUCET</h3>
+        <div class="famount">+<?= EG_PRACTICE_CLAIM ?></div>
         <div class="frow">
           <p class="cd <?= $wait > 0 ? 'waiting' : '' ?>" id="faucetCd">READY — TAKE YOUR CHIPS</p>
           <form method="post">
@@ -715,8 +760,9 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
             <button class="fbtn" id="claimBtn" <?= $wait > 0 ? 'disabled' : '' ?>>CLAIM</button>
           </form>
         </div>
-        <small>free refill every <?= (int)(FAUCET_COOLDOWN / 60) ?> minutes · no strings</small>
+        <small>free refill every <?= (int)(EG_PRACTICE_COOLDOWN / 60) ?> minutes · play money, can't be cashed out</small>
       </div>
+      <?php endif; ?>
 
       <div class="panel">
         <h3>HOUSE ODDS</h3>
@@ -731,7 +777,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
       </div>
 
       <div class="panel">
-        <h3>HALL OF FAME</h3>
+        <h3>HALL OF FAME <small style="color:var(--dim);font-size:.7em"><?= $mode === 'practice' ? '· PRACTICE' : '· REAL EVOTE' ?></small></h3>
         <div class="tabs">
           <button class="tab on" data-t="win" type="button">🏆 WINNERS</button>
           <button class="tab" data-t="lose" type="button">💀 LOSERS</button>
@@ -761,7 +807,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
       </div>
 
       <div class="panel">
-        <h3>LAST SPINS</h3>
+        <h3>LAST SPINS <small style="color:var(--dim);font-size:.7em"><?= $mode === 'practice' ? '· PRACTICE' : '· REAL EVOTE' ?></small></h3>
         <ul class="chatter">
           <?php if (!$chatter): ?><li style="color:var(--dim)">the wheel hasn't turned yet…</li>
           <?php else: foreach ($chatter as $i => $r): $rn = (int)$r['result']; $rnet = (int)$r['payout'] - (int)$r['bet']; ?>
@@ -779,10 +825,11 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
     </aside>
   </main>
 
-  <footer>PLAY-MONEY SALOON · NO REAL GAMBLING · YOUR IDENTITY IS AN ANONYMOUS BROWSER TOKEN</footer>
+  <footer>EVOTE SALOON · <?= EG_PRACTICE ? 'PRACTICE CHIPS ARE PLAY MONEY · ' : '' ?>REAL CHIPS ARE EVOTE (1 CHIP = <?= e(eg_chip_weight()) ?> WEIGHT) · NO LOGIN: SAVE YOUR RECOVERY KEY IN THE WALLET</footer>
 </div>
 
 <div id="confetti" aria-hidden="true"></div>
+<?= eg_panel('EVOTE WALLET', false) ?>
 
 <script>
 (function(){
@@ -830,11 +877,15 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
   window.addEventListener('pageshow', wake);
   window.addEventListener('focus', wake);
 
+  /* ---- mode badge opens the EVOTE wallet drawer ---- */
+  const mb = $('#modeBtn'); if (mb) mb.addEventListener('click', () => window.EGPanel && EGPanel.open());
+  const wb = $('#walletBtn'); if (wb) wb.addEventListener('click', () => window.EGPanel && EGPanel.open());
+
   /* ---- faucet countdown ---- */
   const fau = $('#faucet');
   if (fau) {
     const cd = $('#faucetCd'), btn = $('#claimBtn');
-    let next = +fau.dataset.next;
+    let next = +fau.dataset.next, iv = null;   // declared before tick() runs (it used to throw when the faucet was ready on load)
     const fmt = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     const tick = () => {
       const s = Math.max(0, next - Math.floor(Date.now() / 1000));
@@ -844,7 +895,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
       } else cd.textContent = 'next refill in ' + fmt(s);
     };
     tick();
-    const iv = setInterval(tick, 1000);
+    if (!fau.classList.contains('ready')) iv = setInterval(tick, 1000);
   }
 
   /* ---- credits count-up ---- */
@@ -930,7 +981,7 @@ footer{margin-top:34px;text-align:center;font:500 .66rem Oswald;letter-spacing:.
   $('#spinForm').addEventListener('submit', ev => {
     const t = total();
     if (t <= 0)      { ev.preventDefault(); msg('place at least one chip'); return; }
-    if (t > purse)   { ev.preventDefault(); msg('not enough chips — hit the faucet'); return; }
+    if (t > purse)   { ev.preventDefault(); msg(document.querySelector('#modeBtn.practice') ? 'not enough chips — hit the faucet' : 'not enough chips — deposit in the wallet'); return; }
     $('#betsInput').value = JSON.stringify(bets);
     spinBtn.disabled = true;
   });
