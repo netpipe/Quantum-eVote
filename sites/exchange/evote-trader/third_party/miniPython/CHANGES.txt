@@ -1,0 +1,31 @@
+miniPython - additions for the EVOTE chat bot
+=============================================
+Base: github.com/netpipe/miniPython (main @ 2d789d4). To push these back to your repo:
+    git apply miniPython-bot-additions.patch
+and copy tests/test.c over the repo's test.c (it is the original suite + 12 new cases).
+Everything is backwards compatible: with no limits set, existing programs behave exactly as before.
+
+1) String methods (Python behaviour, checked against python3):
+   startswith, endswith, strip/lstrip/rstrip (whitespace or given chars), split() / split(sep),
+   sep.join(list), replace(old, new), find(sub)
+
+2) Guard rails for running untrusted scripts (off by default):
+   PyMini_SetLimits(max_steps, max_depth) - stops endless loops ("step limit") and runaway
+   recursion ("RecursionError") with a normal error instead of hanging or overflowing the C stack.
+   While limits are on, range() and string repetition refuse absurd sizes (MemoryError) instead
+   of eating all memory. PyMini_ResetSteps() starts a new budget.
+
+3) Embedding API:
+   PyMini_RunString (silent run, error via PyMini_LastError), PyMini_SetError,
+   PyMini_AddFunction (call C from scripts), PyMini_GetGlobal, PyMini_ArgCount/GetArg,
+   PyMini_NewArgs/AppendArg (call script functions from C), PyMini_IsString, PyMini_IsTrue.
+   PyRun_SimpleString is now PyMini_RunString + the usual message on stderr (same output as before).
+
+4) Fix: Py_Initialize after Py_Finalize no longer leaks a fresh None/True/False each time
+   (matters when a host restarts the interpreter, e.g. reloading a bot).
+
+Tests (tests/):
+   test.c    original 36 cases + 12 string-method cases          -> 48 passed
+   limits.c  limits + embedding API, incl. 50 restart cycles     -> 17 passed
+   Both are clean under AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer:
+     cc -g -O0 -fsanitize=address,undefined -o t test.c -lm && ./t

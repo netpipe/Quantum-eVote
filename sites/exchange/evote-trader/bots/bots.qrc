@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/bots">
+    <file>example_trader.py</file>
+  </qresource>
+</RCC>

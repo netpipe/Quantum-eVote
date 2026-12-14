@@ -2,36 +2,47 @@
 declare(strict_types=1);
 
 error_reporting(E_ALL);
-ini_set('display_errors', '1');
+ini_set('display_errors', '0');      // never show errors (paths, SQL) to visitors; they go to the PHP error log
+ini_set('log_errors', '1');
 
 /*
-    Single-file PHP + SQLite demo exchange
+    EVOTE EXCHANGE - single-file PHP + SQLite exchange where every market is priced in EVOTE
     Features:
-    - User login/register
-    - Admin panel
-    - Login attempt limiter
-    - Demo coin listings/placements
-    - Demo balances, no real crypto
-    - Limit order placement + matching
-    - Trade bot for new coins to set price and quote market
-    - CLI bot runner: php exchange.php bot --loop --sleep=15
+    - User login/register, login attempt limiter, admin panel (first admin created on first visit)
+    - EVOTE deposits (voucher / signed transfer lines to the site address) and withdrawals (whole
+      coins to any EVOTE address), signed by the site wallet - via evote-games.php (shared layer)
+    - Coin listings by the admin (site tokens), limit orders + matching, priced in EVOTE
+    - Trade bot that quotes each coin; it trades only with EVOTE the admin funds it with from the
+      house bankroll (it can never create EVOTE)
+    - Site wallet / bankroll / pause: ?admin  (separate password)
+    - CLI bot runner: php index.php bot --loop --sleep=15
 */
 
-define('DB_FILE', __DIR__ . '/exchange.sqlite');
-define('QUOTE_ASSET', 'USD');
+/* ---------------- EVOTE settings ---------------- */
+const EG_GAME             = 'exchange';
+const EG_TITLE            = 'EVOTE Exchange';
+const EVOTE_URL           = 'http://127.0.0.1/evote/index.php';   // server-side URL of the EVOTE index.php
+const EG_DATA_DIR         = __DIR__ . '/exchange-data';           // best: a folder outside the web root
+const EG_PRACTICE         = false;   // the exchange has accounts and real EVOTE only
+const EG_RETURN_IDLE_DAYS = 0;       // not used here (accounts have passwords, no recovery keys)
+require __DIR__ . '/evote-games.php';
 
-define('START_USER_USD', 10000.0);
-
-define('ADMIN_EMAIL', 'admin@example.com');
-define('ADMIN_PASSWORD', 'Admin123!');
+define('QUOTE_ASSET', 'EVOTE');      // every market is priced in EVOTE (weight)
 
 define('BOT_EMAIL', 'bot@exchange.local');
 
 define('LOGIN_MAX_ATTEMPTS', 5);
 define('LOGIN_WINDOW_MINUTES', 15);
 
-define('BOT_BUY_QUOTE', 5000.0);   // approx USD used by bot for buy quote
-define('BOT_SELL_BASE', 1000.0);   // coin amount used by bot for sell quote
+define('BOT_BUY_QUOTE', 50.0);     // max EVOTE the bot puts on its bid per coin (from its funded budget)
+define('BOT_SELL_BASE', 1000.0);   // coin amount the bot offers per coin (site tokens, minted by the bot)
+
+/* Everything users (and the bot's budget) hold in EVOTE is owed - only the rest is free bankroll. */
+eg_add_liability(function (): int {
+    $s = (float)eg_db()->query("SELECT COALESCE(SUM(available + reserved), 0) FROM balances WHERE asset = 'EVOTE'")->fetchColumn();
+    return (int)ceil($s * EG_M - 1e-6);
+});
+eg_route();                          // site wallet / bankroll admin (?admin) - after the hook above
 
 /*
     ------------------------------------------------------------
@@ -80,12 +91,7 @@ function num($value, int $decimals = 8): string
 
 function initDb(): PDO
 {
-    $pdo = new PDO('sqlite:' . DB_FILE);
-    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-
-    $pdo->exec('PRAGMA journal_mode=WAL;');
-    $pdo->exec('PRAGMA foreign_keys=ON;');
-    $pdo->exec('PRAGMA busy_timeout=5000;');
+    $pdo = eg_db();                  // one database in EG_DATA_DIR (protected folder), shared with the wallet layer
 
     $pdo->exec("
         CREATE TABLE IF NOT EXISTS users (
@@ -167,25 +173,29 @@ function initDb(): PDO
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_key ON login_attempts (attempt_key, attempted_at);");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_email ON login_attempts (email);");
 
+    $cols = array_column(fetch_all($pdo, 'PRAGMA table_info(users)'), 'name');
+    if (!in_array('evote_addr', $cols, true)) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN evote_addr TEXT NOT NULL DEFAULT ''");   // last EVOTE address seen for the user
+    }
+
     return $pdo;
 }
 
 function ensureSeed(PDO $pdo): void
 {
-    $admin = fetch_one($pdo, "SELECT id FROM users WHERE email = ?", [ADMIN_EMAIL]);
-
-    if (!$admin) {
-        q(
-            $pdo,
-            "INSERT INTO users (email, password_hash, is_admin) VALUES (?, ?, 1)",
-            [ADMIN_EMAIL, password_hash(ADMIN_PASSWORD, PASSWORD_DEFAULT)]
-        );
-
-        $adminId = (int)$pdo->lastInsertId();
-        creditBalance($pdo, $adminId, QUOTE_ASSET, 1000000.0);
-    }
-
+    // No built-in admin (there used to be admin@example.com / Admin123! with 1,000,000 free credits):
+    // the first admin account is created on the setup page while no admin exists.
     ensureBotUser($pdo);
+}
+
+function hasAdmin(PDO $pdo): bool
+{
+    return (int)val($pdo, "SELECT COUNT(*) FROM users WHERE is_admin = 1") > 0;
+}
+
+function evoteFmt($value): string
+{
+    return eg_fmt((int)floor((float)$value * EG_M + 1e-6));
 }
 
 function ensureBotUser(PDO $pdo): int
@@ -489,6 +499,10 @@ function placeOrder(
 
     if (!$coin) {
         throw new RuntimeException('Coin not found or inactive.');
+    }
+
+    if (eg_setting('paused') === '1') {
+        throw new RuntimeException('Trading is paused by the admin (withdrawals still work).');
     }
 
     $pdo->beginTransaction();
@@ -805,23 +819,22 @@ function runBotCycle(PDO $pdo): array
             continue;
         }
 
-        $buyAmount = floor((BOT_BUY_QUOTE / $bid) * 100000000) / 100000000;
+        $budget = min(BOT_BUY_QUOTE, botEvoteAvailable($pdo, $botId));       // funded EVOTE only
+        $buyAmount = floor(($budget / $bid) * 100000000) / 100000000;
         $sellAmount = BOT_SELL_BASE;
 
-        if ($buyAmount <= 0 || $sellAmount <= 0) {
-            $log[] = "{$symbol}: invalid bot amounts, skipped.";
-            continue;
-        }
-
-        $neededQuote = ($buyAmount * $bid) + 0.01;
-
-        ensureBotLiquidity($pdo, $botId, $symbol, $sellAmount, $neededQuote);
+        ensureBotLiquidity($pdo, $botId, $symbol, $sellAmount, 0.0);
 
         try {
-            placeOrder($pdo, $botId, (int)$coin['id'], 'buy', $buyAmount, $bid, true);
+            if ($buyAmount > 0 && $buyAmount * $bid <= botEvoteAvailable($pdo, $botId)) {
+                placeOrder($pdo, $botId, (int)$coin['id'], 'buy', $buyAmount, $bid, true);
+                $log[] = "{$symbol}: bot bid {$bid} for " . num($buyAmount);
+            } else {
+                $log[] = "{$symbol}: no bot bid (fund the bot with EVOTE in the admin panel)";
+            }
             placeOrder($pdo, $botId, (int)$coin['id'], 'sell', $sellAmount, $ask, true);
 
-            $log[] = "{$symbol}: bot quotes bid {$bid} / ask {$ask}";
+            $log[] = "{$symbol}: bot ask {$ask}";
         } catch (Throwable $e) {
             $log[] = "{$symbol}: bot order error: " . $e->getMessage();
         }
@@ -845,15 +858,20 @@ function ensureBotLiquidity(PDO $pdo, int $botId, string $coinSymbol, float $nee
     );
 
     $baseAvailable = $base ? (float)$base['available'] : 0.0;
-    $quoteAvailable = $quote ? (float)$quote['available'] : 0.0;
 
+    // The bot may mint the site's own coins it sells ...
     if ($baseAvailable < $neededBase) {
         creditBalance($pdo, $botId, $coinSymbol, $neededBase - $baseAvailable);
     }
 
-    if ($quoteAvailable < $neededQuote) {
-        creditBalance($pdo, $botId, QUOTE_ASSET, $neededQuote - $quoteAvailable);
-    }
+    // ... but never EVOTE: its bids are limited to the EVOTE budget the admin funded it with.
+    // (It used to top itself up with free quote currency - with real EVOTE that would let anyone
+    // sell coins to the bot for EVOTE that doesn't exist and withdraw it.)
+}
+
+function botEvoteAvailable(PDO $pdo, int $botId): float
+{
+    return (float)(val($pdo, "SELECT available FROM balances WHERE user_id = ? AND asset = ?", [$botId, QUOTE_ASSET]) ?? 0);
 }
 
 /*
@@ -886,7 +904,7 @@ function handleCli(PDO $pdo): void
         do {
             echo '[' . date('Y-m-d H:i:s') . "] Running bot cycle\n";
 
-            $log = runBotCycle($pdo);
+            $log = eg_lock(fn() => runBotCycle($pdo));
 
             foreach ($log as $line) {
                 echo "  {$line}\n";
@@ -901,8 +919,8 @@ function handleCli(PDO $pdo): void
     }
 
     echo "Usage:\n";
-    echo "  php exchange.php bot\n";
-    echo "  php exchange.php bot --loop --sleep=15\n";
+    echo "  php index.php bot\n";
+    echo "  php index.php bot --loop --sleep=15\n";
 }
 
 /*
@@ -938,15 +956,14 @@ function handlePost(PDO $pdo): void
                 );
 
                 $userId = (int)$pdo->lastInsertId();
-                creditBalance($pdo, $userId, QUOTE_ASSET, START_USER_USD);
 
                 clearLoginAttempts($pdo, $email);
 
                 session_regenerate_id(true);
                 $_SESSION['user_id'] = $userId;
 
-                setFlash('success', 'Account created. You have received demo ' . QUOTE_ASSET . '.');
-                redirect('market');
+                setFlash('success', 'Account created. Deposit EVOTE on your dashboard to start trading.');
+                redirect('dashboard');
             } catch (Throwable $e) {
                 if (strpos($e->getMessage(), 'UNIQUE') !== false) {
                     setFlash('error', 'Email already exists.');
@@ -997,6 +1014,139 @@ function handlePost(PDO $pdo): void
             redirect('login');
             break;
 
+        case 'setup_admin':                  // first admin account - only while there is none
+            if (hasAdmin($pdo)) {
+                setFlash('error', 'The admin account already exists.');
+                redirect('login');
+            }
+
+            $email = strtolower(trim($_POST['email'] ?? ''));
+            $password = $_POST['password'] ?? '';
+
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 10) {
+                setFlash('error', 'Admin: a valid email and a password of at least 10 characters.');
+                redirect('setup');
+            }
+
+            try {
+                q($pdo, "INSERT INTO users (email, password_hash, is_admin) VALUES (?, ?, 1)", [$email, password_hash($password, PASSWORD_DEFAULT)]);
+            } catch (Throwable $e) {
+                setFlash('error', 'That email is already registered.');
+                redirect('setup');
+            }
+
+            session_regenerate_id(true);
+            $_SESSION['user_id'] = (int)$pdo->lastInsertId();
+            setFlash('success', 'Admin account created. Now open ?admin to set the site wallet password and load the site wallet.');
+            redirect('admin');
+            break;
+
+        case 'deposit_evote':
+            $user = requireUser($pdo);
+
+            try {
+                if (eg_site_addr() === '') {
+                    throw new RuntimeException('The site wallet is not set up yet.');
+                }
+
+                $body = eg_redeem_body(trim((string)($_POST['voucher'] ?? '')));
+                $credit = eg_lock(function () use ($pdo, $user, $body) {
+                    $r = eg_evote('redeem', $body);
+                    $credit = 0; $from = '';
+                    $pdo->beginTransaction();
+                    foreach ($r['items'] as $it) {
+                        if (($it['status'] ?? '') !== 'deposited' || ($it['to'] ?? '') !== eg_site_addr()) continue;
+                        $ins = $pdo->prepare('INSERT OR IGNORE INTO eg_deposits(line_hash,player,weight,from_addr,ts) VALUES(?,?,?,?,?)');
+                        $ins->execute([$it['hash'], 'user:' . $user['id'], (int)$it['amount'], $it['from'], time()]);
+                        if ($ins->rowCount() === 1) { $credit += (int)$it['amount']; $from = $from ?: $it['from']; }
+                    }
+                    if ($credit > 0) {
+                        creditBalance($pdo, (int)$user['id'], QUOTE_ASSET, (float)$credit);
+                        q($pdo, "UPDATE users SET evote_addr = CASE WHEN evote_addr = '' THEN ? ELSE evote_addr END WHERE id = ?", [$from, (int)$user['id']]);
+                    }
+                    $pdo->commit();
+                    return $credit;
+                });
+                setFlash($credit > 0 ? 'success' : 'error', $credit > 0 ? "Deposited {$credit} EVOTE." : 'Nothing was credited - is the voucher made out to this site\'s address, and not used before?');
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                setFlash('error', $e->getMessage());
+            }
+
+            redirect('dashboard');
+            break;
+
+        case 'withdraw_evote':
+            $user = requireUser($pdo);
+            $to = trim((string)($_POST['to'] ?? ''));
+            $w = (int)($_POST['weight'] ?? 0);
+
+            try {
+                if (!eg_is_address($to)) throw new RuntimeException('Enter a valid EVOTE address (key id or E2 address).');
+                if ($to === eg_site_addr()) throw new RuntimeException('That is the site address - use your own.');
+                if ($w < 1) throw new RuntimeException('Withdraw a whole number of EVOTE (coins can\'t be split).');
+
+                $res = eg_lock(function () use ($pdo, $user, $to, $w) {
+                    $key = eg_site_key();
+                    if (!$key) throw new RuntimeException('The site wallet is not loaded.');
+                    $avail = (float)(val($pdo, "SELECT available FROM balances WHERE user_id = ? AND asset = ?", [(int)$user['id'], QUOTE_ASSET]) ?? 0);
+                    if ($avail + 1e-9 < $w) throw new RuntimeException('Not enough available EVOTE: you have ' . evoteFmt($avail) . ' (EVOTE in open buy orders is reserved - cancel them first).');
+                    $plan = eg_send_coins($key, $to, $w);
+                    $pdo->beginTransaction();
+                    $u = $pdo->prepare("UPDATE balances SET available = available - ? WHERE user_id = ? AND asset = ? AND available >= ?");
+                    $u->execute([(float)$w, (int)$user['id'], QUOTE_ASSET, (float)$w - 1e-9]);
+                    if ($u->rowCount() !== 1) { $pdo->rollBack(); throw new RuntimeException('Not enough available EVOTE (EVOTE in open buy orders is reserved - cancel them first).'); }
+                    q($pdo, "UPDATE users SET evote_addr = ? WHERE id = ?", [$to, (int)$user['id']]);
+                    $pdo->prepare('INSERT INTO eg_cashouts(player,to_addr,weight,coins,status,ts) VALUES(?,?,?,?,?,?)')->execute(['user:' . $user['id'], $to, $w, $plan['coins'], 'signing', time()]);
+                    $cid = (int)$pdo->lastInsertId();
+                    $pdo->commit();
+                    $sent = 0; $err = '';
+                    try {
+                        $r = eg_evote('redeem', ['lines' => $plan['lines'], 'to' => $to]);
+                        $sent = (int)($r['to']['weight'] ?? 0);
+                        foreach ($r['items'] as $it) if (($it['status'] ?? '') !== 'deposited') $err .= ($it['status'] ?? '?') . ' ' . ($it['err'] ?? '') . '; ';
+                    } catch (Throwable $e) { $err = $e->getMessage(); }
+                    $pdo->beginTransaction();
+                    if ($w - $sent > 0) creditBalance($pdo, (int)$user['id'], QUOTE_ASSET, (float)($w - $sent));
+                    $pdo->prepare('UPDATE eg_cashouts SET status=?, detail=? WHERE id=?')->execute([$sent === $w ? 'sent' : ($sent ? 'partial' : 'failed'), trim($err), $cid]);
+                    $pdo->commit();
+                    return ['sent' => $sent, 'err' => trim($err)];
+                });
+                setFlash($res['sent'] ? 'success' : 'error', $res['sent'] ? "Sent {$res['sent']} EVOTE to your address." . ($res['sent'] < $w ? " The rest is back on your balance ({$res['err']})." : '') : 'Withdrawal failed, your balance is unchanged: ' . $res['err']);
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                setFlash('error', $e->getMessage());
+            }
+
+            redirect('dashboard');
+            break;
+
+        case 'admin_fund_bot':               // move free house EVOTE into the bot's trading budget (or back)
+            requireAdmin($pdo);
+            $amount = (float)($_POST['amount'] ?? 0);
+            $dir = ($_POST['dir'] ?? 'fund') === 'defund' ? 'defund' : 'fund';
+
+            try {
+                if ($amount <= 0) throw new RuntimeException('Enter an amount of EVOTE.');
+                eg_lock(function () use ($pdo, $amount, $dir) {
+                    $botId = ensureBotUser($pdo);
+                    if ($dir === 'fund') {
+                        $bank = eg_bank();
+                        if ($amount * EG_M > $bank['free']) throw new RuntimeException('Only ' . eg_fmt(max(0, $bank['free'])) . ' EVOTE of the bankroll is free (the rest belongs to users).');
+                        creditBalance($pdo, $botId, QUOTE_ASSET, $amount);
+                    } else {
+                        if (botEvoteAvailable($pdo, $botId) + 1e-9 < $amount) throw new RuntimeException('The bot has only ' . evoteFmt(botEvoteAvailable($pdo, $botId)) . ' EVOTE available (cancel its orders or run a bot cycle first).');
+                        adjustBalance($pdo, $botId, QUOTE_ASSET, -$amount, 0.0);
+                    }
+                });
+                setFlash('success', $dir === 'fund' ? "Bot funded with {$amount} EVOTE from the house bankroll." : "{$amount} EVOTE returned from the bot to the house bankroll.");
+            } catch (Throwable $e) {
+                setFlash('error', $e->getMessage());
+            }
+
+            redirect('admin');
+            break;
+
         case 'place_order':
             $user = requireUser($pdo);
 
@@ -1006,7 +1156,7 @@ function handlePost(PDO $pdo): void
             $price = (float)($_POST['price'] ?? 0);
 
             try {
-                placeOrder($pdo, (int)$user['id'], $coinId, $side, $amount, $price);
+                eg_lock(fn() => placeOrder($pdo, (int)$user['id'], $coinId, $side, $amount, $price));
                 setFlash('success', 'Order placed.');
             } catch (Throwable $e) {
                 setFlash('error', $e->getMessage());
@@ -1022,7 +1172,7 @@ function handlePost(PDO $pdo): void
             $coinId = (int)($_POST['coin_id'] ?? 0);
 
             try {
-                cancelOrder($pdo, $orderId, (int)$user['id'], (bool)$user['is_admin']);
+                eg_lock(fn() => cancelOrder($pdo, $orderId, (int)$user['id'], (bool)$user['is_admin']));
                 setFlash('success', 'Order canceled.');
             } catch (Throwable $e) {
                 setFlash('error', $e->getMessage());
@@ -1039,7 +1189,7 @@ function handlePost(PDO $pdo): void
         case 'admin_run_bot':
             requireAdmin($pdo);
 
-            $log = runBotCycle($pdo);
+            $log = eg_lock(fn() => runBotCycle($pdo));
 
             setFlash('success', 'Bot cycle completed. ' . implode(' | ', array_slice($log, 0, 5)));
             redirect('admin');
@@ -1080,7 +1230,7 @@ function handlePost(PDO $pdo): void
                 );
 
                 if ($botEnabled) {
-                    runBotCycle($pdo);
+                    eg_lock(fn() => runBotCycle($pdo));
                 }
 
                 setFlash('success', "Coin {$symbol} created" . ($botEnabled ? ' and bot initialized.' : '.'));
@@ -1128,13 +1278,17 @@ function handlePost(PDO $pdo): void
                 redirect('admin');
             }
 
-            if ($asset !== QUOTE_ASSET) {
-                $coin = fetch_one($pdo, "SELECT id FROM coins WHERE symbol = ?", [$asset]);
+            if ($asset === QUOTE_ASSET) {
+                // EVOTE only comes in by deposit: crediting it from here would create EVOTE that isn't in the site wallet
+                setFlash('error', 'EVOTE can\'t be credited by hand - users deposit it, and the bot is funded from the bankroll below.');
+                redirect('admin');
+            }
 
-                if (!$coin) {
-                    setFlash('error', 'Asset is not USD or an existing coin symbol.');
-                    redirect('admin');
-                }
+            $coin = fetch_one($pdo, "SELECT id FROM coins WHERE symbol = ?", [$asset]);
+
+            if (!$coin) {
+                setFlash('error', 'Asset is not an existing coin symbol.');
+                redirect('admin');
             }
 
             $target = fetch_one($pdo, "SELECT id FROM users WHERE email = ?", [$email]);
@@ -1178,7 +1332,7 @@ function renderHeader(string $page, ?array $user): void
 <html>
 <head>
 <meta charset="utf-8">
-<title>Demo Exchange</title>
+<title>EVOTE Exchange</title>
 <style>
     body {
         font-family: Arial, sans-serif;
@@ -1563,6 +1717,34 @@ function renderDashboard(PDO $pdo, array $user): void
 
     echo '<h1>Dashboard</h1>';
 
+    $site = eg_site_addr();
+    $avail = (float)(val($pdo, "SELECT available FROM balances WHERE user_id = ? AND asset = ?", [(int)$user['id'], QUOTE_ASSET]) ?? 0);
+    ?>
+    <h2>Deposit EVOTE</h2>
+    <?php if ($site === ''): ?>
+        <p>The site wallet isn't set up yet - deposits open once the admin loads it.</p>
+    <?php else: ?>
+        <p class="small">In the EVOTE wallet make an <b>offline voucher</b> (or "Sign offline" in Send) to this site's address, then paste it here. Signed transfer lines work too.</p>
+        <p class="small" style="word-break:break-all">Site address: <code><?= h($site) ?></code></p>
+        <form method="post" action="?page=dashboard">
+            <input type="hidden" name="action" value="deposit_evote">
+            <?= csrfField() ?>
+            <div><textarea name="voucher" rows="4" style="width:100%" placeholder='{"format":"evote-voucher", ...}  or  SIGNED_TRANSFER|1|...' required></textarea></div>
+            <button>Deposit</button>
+        </form>
+    <?php endif; ?>
+
+    <h2>Withdraw EVOTE</h2>
+    <p class="small">Whole coins from the site's wallet to your EVOTE address (coins can't be split - fractions stay here). Available: <b><?= evoteFmt($avail) ?></b> EVOTE.</p>
+    <form method="post" action="?page=dashboard">
+        <input type="hidden" name="action" value="withdraw_evote">
+        <?= csrfField() ?>
+        <div><input type="text" name="to" placeholder="your key id, or an E2... address" value="<?= h($user['evote_addr'] ?? '') ?>" style="width:100%" required></div>
+        <div><input type="number" name="weight" min="1" step="1" placeholder="whole EVOTE" required></div>
+        <button>Withdraw</button>
+    </form>
+    <?php
+
     echo '<h2>Balances</h2>';
 
     if (!$balances) {
@@ -1651,7 +1833,24 @@ function renderAdmin(PDO $pdo, array $user): void
     echo '<h1>Admin Panel</h1>';
 
     echo '<h2>Run Bot</h2>';
-    echo '<p class="small">Use this for a one-time bot cycle. For continuous bot operation use CLI: php exchange.php bot --loop --sleep=15</p>';
+    echo '<p class="small">Use this for a one-time bot cycle. For continuous bot operation use CLI: php index.php bot --loop --sleep=15</p>';
+    $botId = ensureBotUser($pdo);
+    $botAvail = botEvoteAvailable($pdo, $botId);
+    $botRes = (float)(val($pdo, "SELECT reserved FROM balances WHERE user_id = ? AND asset = ?", [$botId, QUOTE_ASSET]) ?? 0);
+    try { $bank = eg_bank(); $bankLine = 'Site wallet holds <b>' . eg_fmt($bank['holdings']) . '</b> EVOTE · owed to users (incl. the bot budget) <b>' . eg_fmt($bank['liabilities']) . '</b> · free <b>' . eg_fmt($bank['free']) . '</b>'; }
+    catch (Throwable $e) { $bankLine = 'Bankroll unavailable: ' . h($e->getMessage()); }
+    echo '<h2>Bot EVOTE budget</h2>';
+    echo '<p class="small">The bot buys coins only with EVOTE you give it from the free bankroll (it can no longer create EVOTE). ' . $bankLine . '. '
+       . 'Bot: <b>' . evoteFmt($botAvail) . '</b> available + <b>' . evoteFmt($botRes) . '</b> in open bids. Site wallet, bankroll, pause: <a href="?admin">?admin</a></p>';
+    ?>
+    <form method="post" action="?page=admin" class="inline">
+        <input type="hidden" name="action" value="admin_fund_bot">
+        <?= csrfField() ?>
+        <input type="number" name="amount" step="any" min="0" placeholder="EVOTE" required>
+        <select name="dir"><option value="fund">fund the bot</option><option value="defund">take back from the bot</option></select>
+        <button>Apply</button>
+    </form>
+    <?php
     ?>
     <form method="post" action="?page=admin">
         <input type="hidden" name="action" value="admin_run_bot">
@@ -1666,7 +1865,7 @@ function renderAdmin(PDO $pdo, array $user): void
         <?= csrfField() ?>
 
         <div><input type="text" name="symbol" placeholder="Symbol, e.g. DOGE" required></div>
-        <div><input type="text" name="name" placeholder="Name, e.g. Dogecoin Demo"></div>
+        <div><input type="text" name="name" placeholder="Name, e.g. Vote Token"></div>
         <div><input type="number" name="initial_price" step="any" min="0" placeholder="Initial price" required></div>
         <div><input type="number" name="bot_spread_pct" step="any" min="0.05" max="25" value="2" placeholder="Bot spread %"></div>
         <div><label><input type="checkbox" name="bot_enabled" checked> Enable trade bot</label></div>
@@ -1681,7 +1880,7 @@ function renderAdmin(PDO $pdo, array $user): void
         <?= csrfField() ?>
 
         <div><input type="email" name="email" placeholder="User email" required></div>
-        <div><input type="text" name="asset" value="USD" placeholder="Asset, USD or coin symbol" required></div>
+        <div><input type="text" name="asset" value="" placeholder="Coin symbol (site tokens only - not EVOTE)" required></div>
         <div><input type="number" name="amount" step="any" min="0" placeholder="Amount" required></div>
 
         <button>Credit</button>
@@ -1869,6 +2068,8 @@ function renderAdmin(PDO $pdo, array $user): void
 $isCli = PHP_SAPI === 'cli';
 
 if (!$isCli) {
+    // session cookie: not readable by scripts, not sent on cross-site requests, HTTPS-only when on HTTPS
+    session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off']);
     session_start();
 }
 
@@ -1888,6 +2089,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $user = currentUser($pdo);
 $page = $_GET['page'] ?? 'market';
 
+if (!hasAdmin($pdo) && !in_array($page, ['setup'], true) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+    redirect('setup');               // fresh install: create the admin account first
+}
+
+if ($page === 'setup' && hasAdmin($pdo)) {
+    redirect('login');
+}
+
 if ($page === 'dashboard') {
     $user = requireUser($pdo);
 }
@@ -1901,6 +2110,20 @@ renderHeader($page, $user);
 echo renderFlash();
 
 switch ($page) {
+    case 'setup':
+        ?>
+        <h1>Set up the exchange</h1>
+        <p>Create the admin account (there is no built-in one). Then open <code>?admin</code> for the site wallet.</p>
+        <form method="post" action="?page=setup">
+            <input type="hidden" name="action" value="setup_admin">
+            <?= csrfField() ?>
+            <div><input type="email" name="email" placeholder="Admin email" required></div>
+            <div><input type="password" name="password" placeholder="Admin password (at least 10 characters)" minlength="10" required></div>
+            <button>Create admin</button>
+        </form>
+        <?php
+        break;
+
     case 'login':
         renderLogin();
         break;
