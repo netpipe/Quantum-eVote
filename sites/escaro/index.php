@@ -33,6 +33,10 @@ const DEFAULT_SETTINGS = [
     'support_email' => 'support@your-domain.example',
     'payment_link'  => 'https://YOUR-PAYMENT-PROVIDER.example/checkout?amount={amount}&currency={currency}&ref={code}',
     'verify_link'   => 'https://YOUR-DOMAIN.example/index.php?page=verify&code={code}',
+    'observer_share'     => '40',      // % of the Desk fee paid to the deal's Observer
+    'observer_extra_pct' => '0',       // extra % of the amount for the Observer, on top of the Desk fee (seller pays)
+    'observer_when'      => 'always',  // 'always' = every completed deal, 'arbitrated' = only when the Observer settles it
+    'observer_on_refund' => '0',       // 1 = an Observer refund still pays the Observer's share (out of the refund)
 ];
 
 /* ═════════════════ 2 · CORE ═════════════════ */
@@ -102,8 +106,10 @@ function db(): PDO {
         delta_m INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_ev_ledger_user ON ev_ledger(user_id, id)");
     $dcols = array_column($pdo->query("PRAGMA table_info(deals)")->fetchAll(), 'name');
-    foreach (['amount_m','held_m','paid_m','fee_m','refund_m'] as $c)
+    foreach (['amount_m','held_m','paid_m','fee_m','refund_m','obs_m','obs_refund'] as $c)
         if (!in_array($c, $dcols, true)) $pdo->exec("ALTER TABLE deals ADD COLUMN $c INTEGER NOT NULL DEFAULT 0");
+    foreach (['obs_share' => "REAL NOT NULL DEFAULT 0", 'obs_extra' => "REAL NOT NULL DEFAULT 0", 'obs_when' => "TEXT NOT NULL DEFAULT 'always'"] as $c => $t)
+        if (!in_array($c, $dcols, true)) $pdo->exec("ALTER TABLE deals ADD COLUMN $c $t");      // old deals: no Observer share
 
     $st = $pdo->prepare("INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)");
     foreach (DEFAULT_SETTINGS as $k=>$v) $st->execute([$k,$v]);
@@ -312,10 +318,30 @@ function ev_fund(int $dealId, array $u): string|bool {
         return true;
     });
 }
-/* the held EVOTE leaves the deal exactly once. $out 'release' (seller, minus fee) | 'refund' (buyer).
-   $event = the deal event to log (funds_released, force_refunded, ...). true, or an error message */
-function ev_settle(int $dealId, string $out, string $actor, string $event): string|bool {
-    return ev_tx(function () use ($dealId, $out, $actor, $event) {
+/* How a settled amount splits (integer units: milli-EVOTE, or cents for display of other currencies).
+   The Observer's terms are locked on the deal when it is created:
+     obs_share  = % of the Desk fee that goes to the Observer
+     obs_extra  = extra % of the amount for the Observer, on top of the Desk fee (paid by the seller on release)
+     obs_when   = 'always' (every completed deal) | 'arbitrated' (only when the Observer settles it themselves)
+     obs_refund = 1: when the Observer refunds a deal, their share comes out of the refund
+   Returns ['fee' => Desk fee incl. the Observer's cut of it, 'house', 'obs', 'payee' (seller on release, buyer on refund)] */
+function obs_split(int $amt, array $d, string $out, bool $byObs): array {
+    $fee   = ev_fee_m($amt, (float)$d['fee_pct']);
+    $share = (int)floor($fee * max(0, min(100, (float)($d['obs_share'] ?? 0))) / 100);
+    $extra = (int)floor($amt * max(0, min(25, (float)($d['obs_extra'] ?? 0))) / 100);
+    $qual  = (int)($d['observer_id'] ?? 0) > 0 && (($d['obs_when'] ?? 'always') === 'always' || $byObs);
+    if ($out === 'release') {
+        $obs = $qual ? $share + $extra : 0;
+        return ['fee' => $fee, 'house' => $fee - ($qual ? $share : 0), 'obs' => $obs, 'payee' => $amt - $fee - ($qual ? $extra : 0)];
+    }
+    $obs = ($byObs && $qual && (int)($d['obs_refund'] ?? 0) === 1) ? min($amt, $share + $extra) : 0;
+    return ['fee' => 0, 'house' => 0, 'obs' => $obs, 'payee' => $amt - $obs];
+}
+/* the held EVOTE leaves the deal exactly once. $out 'release' (seller, minus fees) | 'refund' (buyer).
+   $event = the deal event to log (funds_released, force_refunded, ...); $byObs = the deal's Observer settled it.
+   true, or an error message */
+function ev_settle(int $dealId, string $out, string $actor, string $event, bool $byObs = false): string|bool {
+    return ev_tx(function () use ($dealId, $out, $actor, $event, $byObs) {
         $d = ev_deal($dealId);
         $held = (int)$d['held_m'];
         if ($held <= 0) return in_array($d['status'], ['released', 'refunded'], true)
@@ -323,16 +349,20 @@ function ev_settle(int $dealId, string $out, string $actor, string $event): stri
             : 'No EVOTE is held for this deal (it was never funded), so there is nothing to ' . ($out === 'release' ? 'release.' : 'refund. Cancel it instead.');
         $to = $out === 'release' ? ev_seller_id($d) : ev_buyer_id($d);
         if (!$to) return 'That seat is empty - nobody to pay.';
-        $fee = $out === 'release' ? ev_fee_m($held, (float)$d['fee_pct']) : 0;
-        $q = db()->prepare('UPDATE deals SET held_m=0, status=?, paid_m=paid_m+?, fee_m=fee_m+?, refund_m=refund_m+?, updated=? WHERE id=? AND held_m=?');
-        $q->execute([$out === 'release' ? 'released' : 'refunded', $out === 'release' ? $held - $fee : 0, $fee, $out === 'refund' ? $held : 0, now(), $dealId, $held]);
+        $sp = obs_split($held, $d, $out, $byObs);
+        $q = db()->prepare('UPDATE deals SET held_m=0, status=?, paid_m=paid_m+?, fee_m=fee_m+?, obs_m=obs_m+?, refund_m=refund_m+?, updated=? WHERE id=? AND held_m=?');
+        $q->execute([$out === 'release' ? 'released' : 'refunded', $out === 'release' ? $sp['payee'] : 0, $sp['house'], $sp['obs'],
+                      $out === 'refund' ? $sp['payee'] : 0, now(), $dealId, $held]);
         if ($q->rowCount() !== 1) return 'This deal was already settled.';
-        ev_credit($to, $held - $fee, $dealId, $out, $d['code']);
-        if ($fee > 0) ev_log(0, $fee, $dealId, 'fee', $d['code']);          // user 0 = the site (house)
+        if ($sp['payee'] + $sp['house'] + $sp['obs'] !== $held) throw new RuntimeException('split does not add up');   // never pays more than held
+        ev_credit($to, $sp['payee'], $dealId, $out, $d['code']);
+        if ($sp['obs'] > 0) ev_credit((int)$d['observer_id'], $sp['obs'], $dealId, 'observer', $d['code']);
+        if ($sp['house'] > 0) ev_log(0, $sp['house'], $dealId, 'fee', $d['code']);          // user 0 = the site (house)
         db()->prepare("UPDATE disputes SET status='resolved', resolution=?, resolved_at=? WHERE deal_id=? AND status='open'")
             ->execute([$out === 'release' ? 'released to seller' : 'refunded to buyer', now(), $dealId]);
         log_event($dealId, $actor, $event);
         log_event($dealId, 'escrow', $out === 'release' ? 'evote_paid_seller' : 'evote_refunded');
+        if ($sp['obs'] > 0) log_event($dealId, 'escrow', 'evote_paid_observer');
         return true;
     });
 }
@@ -503,9 +533,10 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
         
         $fee=(float)setting('fee_pct','2.5');
         $code=gen_code();
-        db()->prepare("INSERT INTO deals(code,creator_id,creator_role,counter_name,counter_email,observer_id,observer_name,amount,currency,fee_pct,item,status,created,updated,amount_m)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment',?,?,?)")
-            ->execute([$code,$u['id'],$role,$cname,enc($cemail),$ob['id'],$ob['username'],$amount,$cur,$fee,enc($item),now(),now(),$amountM]);
+        db()->prepare("INSERT INTO deals(code,creator_id,creator_role,counter_name,counter_email,observer_id,observer_name,amount,currency,fee_pct,item,status,created,updated,amount_m,obs_share,obs_extra,obs_when,obs_refund)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment',?,?,?,?,?,?,?)")
+            ->execute([$code,$u['id'],$role,$cname,enc($cemail),$ob['id'],$ob['username'],$amount,$cur,$fee,enc($item),now(),now(),$amountM,
+                       (float)setting('observer_share','40'),(float)setting('observer_extra_pct','0'),setting('observer_when','always')==='arbitrated'?'arbitrated':'always',(int)setting('observer_on_refund','0')===1?1:0]);
         $id=(int)db()->lastInsertId();
         log_event($id,$u['username'],'created');
         log_event($id,$ob['username'],'observer_invited');
@@ -602,8 +633,8 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
         
         if (is_evote($d) && in_array($d['status'], ['paid', 'shipped', 'delivered', 'disputed'], true)) {
             $rel = $act === 'observer_release';
-            $r = ev_settle($id, $rel ? 'release' : 'refund', $u['username'], $rel ? 'force_released' : 'force_refunded');
-            flash_set($r===true ? 'ok' : 'error', $r===true ? ($rel ? 'EVOTE force-released to the seller (minus the fee).' : 'EVOTE force-refunded to the buyer.') : $r);
+            $r = ev_settle($id, $rel ? 'release' : 'refund', $u['username'], $rel ? 'force_released' : 'force_refunded', $side === 'observer');
+            flash_set($r===true ? 'ok' : 'error', $r===true ? ($rel ? 'EVOTE force-released to the seller (minus the fees).' : 'EVOTE force-refunded to the buyer.') : $r);
         } elseif (in_array($d['status'], ['paid', 'shipped', 'delivered', 'disputed'], true)) {
             $closeDp = db()->prepare("UPDATE disputes SET status='resolved', resolution=?, resolved_at=? WHERE deal_id=? AND status='open'");
             $closeDp->execute([$act === 'observer_release' ? 'released to seller' : 'refunded to buyer', now(), $id]);
@@ -711,11 +742,16 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
             go(app_url('page=admin'));
         }
         if ($act==='admin_settings') {
-            $allowed=['site_name','tagline','fee_pct','currency','support_email','payment_link','verify_link'];
+            $allowed=['site_name','tagline','fee_pct','currency','support_email','payment_link','verify_link','observer_share','observer_extra_pct','observer_when','observer_on_refund'];
+            if (isset($_POST['observer_share']) && !isset($_POST['observer_on_refund'])) $_POST['observer_on_refund']='0';   // unticked checkbox
             foreach ($allowed as $k) {
                 if (!isset($_POST[$k])) continue;
                 $v=trim($_POST[$k]);
                 if ($k==='fee_pct') { $v=(string)max(0,min(25,(float)$v)); }
+                if ($k==='observer_share') { $v=(string)max(0,min(100,(float)$v)); }
+                if ($k==='observer_extra_pct') { $v=(string)max(0,min(25,(float)$v)); }
+                if ($k==='observer_when') { $v=$v==='arbitrated'?'arbitrated':'always'; }
+                if ($k==='observer_on_refund') { $v=$v==='1'?'1':'0'; }
                 if ($k==='currency' && !in_array($v,CURRENCIES,true)) continue;
                 set_setting($k,$v);
             }
@@ -1091,7 +1127,7 @@ if ($page==='wallet') {
     $cq=db()->prepare("SELECT * FROM eg_cashouts WHERE player=? ORDER BY id DESC LIMIT 10"); $cq->execute(['user:'.$uid]); $cos=$cq->fetchAll();
     $aq=db()->prepare('SELECT addr FROM ev_accounts WHERE user_id=?'); $aq->execute([$uid]); $myAddr=(string)($aq->fetchColumn() ?: ''); $aq->closeCursor();
     $site=eg_site_addr(); $loaded=eg_site_key()!==null;
-    $KIND=['deposit'=>'Deposit','withdraw'=>'Withdrawal','withdraw_back'=>'Withdrawal returned','fund'=>'Paid into escrow','release'=>'Released to you','refund'=>'Refunded to you'];
+    $KIND=['deposit'=>'Deposit','withdraw'=>'Withdrawal','withdraw_back'=>'Withdrawal returned','fund'=>'Paid into escrow','release'=>'Released to you','refund'=>'Refunded to you','observer'=>'Observer fee'];
     html_head('EVOTE wallet'); masthead(); ?>
 <div class="wrap" style="max-width:900px;padding-top:40px;padding-bottom:80px">
   <p class="eyebrow">Your EVOTE</p>
@@ -1219,6 +1255,9 @@ if ($page==='new') {
         <input class="inp mono" name="observer_username" required placeholder="e.g. escrow_agent_01">
         <p class="note">This registered user acts as the 3rd party. They can read the chat, view proof, and resolve disputes. Their reputation is visible to all.</p>
       </div>
+      <?php $osh=(float)setting('observer_share','40'); $oex=(float)setting('observer_extra_pct','0'); ?>
+      <?php if ($osh>0 || $oex>0): ?><p class="note">Observer: <?=$osh>0?'<b class="mono">'.esc((string)$osh).'%</b> of the Desk fee':''?><?=$osh>0&&$oex>0?' + ':''?><?=$oex>0?'<b class="mono">'.esc((string)$oex).'%</b> of the amount (paid by the seller)':''?>,
+        <?=setting('observer_when','always')==='arbitrated'?'only when they settle the deal themselves':'on every completed deal'?><?=setting('observer_on_refund','0')==='1'?'; an Observer refund also pays their share':''?>.</p><?php endif; ?>
       <p class="note">EVOTE deals: the buyer pays from their EVOTE balance (Wallet page), the site holds it until release or refund. Up to 3 decimals.</p>
       <p class="note">Desk fee: <b class="mono"><?=esc(setting('fee_pct','2.5'))?>%</b>, deducted on release. After creating, you'll get a share link — the counterparty claims their seat from it.</p>
       <div class="actrow" style="margin-top:18px"><button class="btn btn-gold" type="submit">Seal &amp; open deal →</button></div>
@@ -1255,7 +1294,7 @@ if ($page==='deal') {
         'proof_locked'=>'Immutable proof locked by seller','delivery_marked'=>'Delivery marked by seller','funds_released'=>'Funds released to seller',
         'dispute_opened'=>'Dispute opened','deal_cancelled'=>'Deal cancelled','admin_status'=>'Status set by the Desk',
         'dispute_resolved'=>'Dispute resolved by the Desk','message_sent'=>'Message sent','force_released'=>'Observer forced release','force_refunded'=>'Observer forced refund','observer_invited'=>'Observer invited to deal',
-        'evote_funded'=>'Buyer paid in EVOTE — held by the site','evote_paid_seller'=>'Held EVOTE paid to the seller (fee to the Desk)','evote_refunded'=>'Held EVOTE returned to the buyer'];
+        'evote_funded'=>'Buyer paid in EVOTE — held by the site','evote_paid_seller'=>'Held EVOTE paid to the seller (fee to the Desk)','evote_refunded'=>'Held EVOTE returned to the buyer','evote_paid_observer'=>'Observer share paid to the Observer'];
       $pay=render_tpl(setting('payment_link',''),['amount'=>number_format((float)$d['amount'],2,'.',''),'currency'=>$d['currency'],'code'=>$d['code']]);
       $payReady=!str_contains($pay,'YOUR-');
       $verify=render_tpl(setting('verify_link',''),['code'=>$d['code']]);
@@ -1502,8 +1541,20 @@ if ($page==='deal') {
     <div class="panel reveal"><div class="box">
       <h4>Settlement</h4>
       <div class="kv"><span>Gross</span><b><?=esc(money((float)$d['amount'],$d['currency']))?></b></div>
-      <div class="kv"><span>Desk fee (<?=esc((string)$d['fee_pct'])?>%)</span><b>−<?=esc(money($fee,$d['currency']))?></b></div>
-      <div class="kv"><span>Seller receives</span><b style="color:#175c3c"><?=esc(money((float)$d['amount']-$fee,$d['currency']))?></b></div>
+      <?php $U = is_evote($d) ? EG_M : 100; $amtU = is_evote($d) ? (int)$d['amount_m'] : (int)round((float)$d['amount']*100);
+            $spA = obs_split($amtU, $d, 'release', true); $spN = obs_split($amtU, $d, 'release', false); $spR = obs_split($amtU, $d, 'refund', true);
+            $um = fn(int $x) => money($x / $U, $d['currency']); ?>
+      <div class="kv"><span>Desk fee (<?=esc((string)$d['fee_pct'])?>%)</span><b>−<?=esc($um($spA['fee']))?></b></div>
+      <?php if ($spA['obs'] > 0): ?>
+      <?php if ($spA['fee'] - $spA['house'] > 0): ?><div class="kv" style="font-size:.92em"><span>· of which to the Observer (<?=esc((string)(float)$d['obs_share'])?>% of the fee)</span><b><?=esc($um($spA['fee'] - $spA['house']))?></b></div><?php endif; ?>
+      <?php if ($spA['payee'] < $amtU - $spA['fee']): ?><div class="kv"><span>Observer fee (<?=esc((string)(float)$d['obs_extra'])?>%)</span><b>−<?=esc($um($amtU - $spA['fee'] - $spA['payee']))?></b></div><?php endif; ?>
+      <?php endif; ?>
+      <div class="kv"><span>Seller receives</span><b style="color:#175c3c"><?=esc($um($spA['payee']))?></b></div>
+      <?php if ($spA['obs'] > 0): ?><div class="kv"><span>Observer receives</span><b style="color:#5d3fd3"><?=esc($um($spA['obs']))?></b></div>
+        <?php if ($d['obs_when'] === 'arbitrated'): ?><p class="note" style="margin:4px 0 0">The Observer is only paid if they settle the deal themselves<?=$spN['payee']>$spA['payee']?' (otherwise the seller receives '.esc($um($spN['payee'])).')':''?>.</p><?php endif; ?>
+        <?php if ($spR['obs'] > 0): ?><p class="note" style="margin:4px 0 0">If the Observer refunds the deal, they keep <?=esc($um($spR['obs']))?> and the buyer gets <?=esc($um($spR['payee']))?> back.</p><?php endif; ?>
+      <?php endif; ?>
+      <?php if (is_evote($d) && (int)$d['obs_m']>0): ?><div class="kv" style="margin-top:6px"><span>Paid to the Observer</span><b class="mono"><?=esc(eg_fmt((int)$d['obs_m']))?> EVOTE</b></div><?php endif; ?>
       <?php if (is_evote($d)): ?>
       <div class="kv" style="margin-top:8px;border-top:1px dashed rgba(0,0,0,.15);padding-top:8px"><span>Held in escrow now</span><b class="mono"><?=esc(eg_fmt((int)$d['held_m']))?> EVOTE</b></div>
       <?php if ((int)$d['paid_m']>0): ?><div class="kv"><span>Paid to seller</span><b class="mono"><?=esc(eg_fmt((int)$d['paid_m']))?> EVOTE</b></div>
@@ -1552,6 +1603,7 @@ if ($page==='admin') {
         $evHeld=(int)db()->query('SELECT COALESCE(SUM(held_m),0) FROM deals')->fetchColumn();
         $evHeldN=(int)db()->query('SELECT COUNT(*) FROM deals WHERE held_m>0')->fetchColumn();
         $evFees=(int)db()->query("SELECT COALESCE(SUM(delta_m),0) FROM ev_ledger WHERE kind='fee'")->fetchColumn();
+        $evObs=(int)db()->query("SELECT COALESCE(SUM(delta_m),0) FROM ev_ledger WHERE kind='observer'")->fetchColumn();
         $evDep=(int)db()->query('SELECT COALESCE(SUM(weight),0) FROM eg_deposits')->fetchColumn();
         $evOut=(int)db()->query("SELECT COALESCE(SUM(weight),0) FROM eg_cashouts WHERE status IN ('sent','partial')")->fetchColumn();
         $evTop=db()->query('SELECT a.user_id, a.bal_m, a.addr, u.username FROM ev_accounts a LEFT JOIN users u ON u.id=a.user_id WHERE a.bal_m>0 ORDER BY a.bal_m DESC LIMIT 25')->fetchAll();
@@ -1563,7 +1615,8 @@ if ($page==='admin') {
       <div><div class="kv"><span>User balances</span><b class="mono"><?=esc(eg_fmt($evBal))?></b></div>
            <div class="kv"><span>Held on <?=$evHeldN?> deal(s)</span><b class="mono"><?=esc(eg_fmt($evHeld))?></b></div></div>
       <div><div class="kv"><span>Owed in total</span><b class="mono"><?=esc(eg_fmt($evBal+$evHeld))?></b></div>
-           <div class="kv"><span>Fees earned</span><b class="mono" style="color:#175c3c"><?=esc(eg_fmt($evFees))?></b></div></div>
+           <div class="kv"><span>Fees earned</span><b class="mono" style="color:#175c3c"><?=esc(eg_fmt($evFees))?></b></div>
+           <div class="kv"><span>Paid to Observers</span><b class="mono" style="color:#5d3fd3"><?=esc(eg_fmt($evObs))?></b></div></div>
       <div><div class="kv"><span>Deposited</span><b class="mono"><?=esc((string)$evDep)?></b></div>
            <div class="kv"><span>Withdrawn</span><b class="mono"><?=esc((string)$evOut)?></b></div></div>
     </div>
@@ -1627,6 +1680,16 @@ if ($page==='admin') {
         <div class="field"><label class="lbl">Desk fee %</label><input class="inp mono" name="fee_pct" type="number" step="0.1" min="0" max="25" value="<?=esc((string)setting('fee_pct'))?>"></div>
         <div class="field" style="grid-column:span 2"><label class="lbl">Support email</label><input class="inp" name="support_email" value="<?=esc((string)setting('support_email'))?>"></div>
       </div>
+      <div class="frow3" style="margin-top:14px">
+        <div class="field"><label class="lbl">Observer share (% of the Desk fee)</label><input class="inp mono" name="observer_share" type="number" step="any" min="0" max="100" value="<?=esc((string)setting('observer_share','40'))?>"></div>
+        <div class="field"><label class="lbl">Extra Observer fee (% of amount, seller pays)</label><input class="inp mono" name="observer_extra_pct" type="number" step="any" min="0" max="25" value="<?=esc((string)setting('observer_extra_pct','0'))?>"></div>
+        <div class="field"><label class="lbl">Observer is paid</label><select class="inp" name="observer_when">
+          <option value="always" <?=setting('observer_when','always')!=='arbitrated'?'selected':''?>>on every completed deal</option>
+          <option value="arbitrated" <?=setting('observer_when','always')==='arbitrated'?'selected':''?>>only when the Observer settles it</option></select></div>
+      </div>
+      <label class="note" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" name="observer_on_refund" value="1" <?=setting('observer_on_refund','0')==='1'?'checked':''?>>
+        When the Observer refunds a deal, their share comes out of the refund (otherwise a refund returns everything).</label>
+      <p class="note">These Observer terms are locked onto each deal when it is opened, so changes only affect new deals.</p>
       <div class="field" style="margin-top:14px"><label class="lbl">Payment link template — TODO: your processor. Tokens: {amount} {currency} {code}</label>
         <textarea class="inp mono" name="payment_link" style="font-size:12px"><?=esc((string)setting('payment_link'))?></textarea></div>
       <div class="field" style="margin-top:14px"><label class="lbl">Public verify link template. Token: {code}</label>
