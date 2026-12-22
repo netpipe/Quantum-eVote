@@ -105,6 +105,22 @@ function db(): PDO {
     $pdo->exec("CREATE TABLE IF NOT EXISTS ev_ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, deal_id INTEGER, kind TEXT NOT NULL,
         delta_m INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_ev_ledger_user ON ev_ledger(user_id, id)");
+    /* AUCTIONS (auction.php): listings, bids, money held for bids / pre-buy pledges, and the orders they become */
+    $pdo->exec("CREATE TABLE IF NOT EXISTS au_categories(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS au_auctions(id INTEGER PRIMARY KEY, seller_id INTEGER NOT NULL, observer_id INTEGER NOT NULL,
+        category_id INTEGER, title TEXT NOT NULL, description TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'standard',
+        start_m INTEGER NOT NULL DEFAULT 0, buy_now_m INTEGER NOT NULL DEFAULT 0, current_m INTEGER NOT NULL DEFAULT 0, incr_m INTEGER NOT NULL DEFAULT 1000,
+        qty_total INTEGER NOT NULL DEFAULT 1, min_pool_qty INTEGER NOT NULL DEFAULT 1, prebuy_m INTEGER NOT NULL DEFAULT 0, ship_date TEXT,
+        ends_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', image_url TEXT, hits INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_au_status ON au_auctions(status, ends_at)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS au_bids(id INTEGER PRIMARY KEY, auction_id INTEGER NOT NULL, user_id INTEGER NOT NULL, amount_m INTEGER NOT NULL, created TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_au_bids ON au_bids(auction_id, amount_m)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS au_holds(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, auction_id INTEGER NOT NULL, kind TEXT NOT NULL,
+        amount_m INTEGER NOT NULL CHECK(amount_m>=0), qty INTEGER NOT NULL DEFAULT 1, addr TEXT, status TEXT NOT NULL DEFAULT 'held', deal_id INTEGER,
+        created TEXT NOT NULL, updated TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_au_holds ON au_holds(auction_id, status)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS au_orders(id INTEGER PRIMARY KEY, auction_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL, qty INTEGER NOT NULL,
+        amount_m INTEGER NOT NULL, kind TEXT NOT NULL, deal_id INTEGER, addr TEXT, shipped INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL)");
     $dcols = array_column($pdo->query("PRAGMA table_info(deals)")->fetchAll(), 'name');
     foreach (['amount_m','held_m','paid_m','fee_m','refund_m','obs_m','obs_refund'] as $c)
         if (!in_array($c, $dcols, true)) $pdo->exec("ALTER TABLE deals ADD COLUMN $c INTEGER NOT NULL DEFAULT 0");
@@ -284,7 +300,8 @@ function ev_debit(int $uid, int $m, ?int $dealId, string $kind, string $note = '
 }
 /* everything the site owes: account balances + EVOTE held on deals (fees are the site's own) */
 function ev_liability(): int {
-    return (int)db()->query('SELECT COALESCE((SELECT SUM(bal_m) FROM ev_accounts),0) + COALESCE((SELECT SUM(held_m) FROM deals),0)')->fetchColumn();
+    return (int)db()->query("SELECT COALESCE((SELECT SUM(bal_m) FROM ev_accounts),0) + COALESCE((SELECT SUM(held_m) FROM deals),0)
+                             + COALESCE((SELECT SUM(amount_m) FROM au_holds WHERE status='held'),0)")->fetchColumn();
 }
 /* one money move: the wallet layer's lock (one at a time) + one write transaction (all or nothing) */
 function ev_tx(callable $fn) {
@@ -368,6 +385,7 @@ function ev_settle(int $dealId, string $out, string $actor, string $event, bool 
 }
 
 eg_add_liability(fn(): int => ev_liability());
+if (defined('ESCARO_LIB')) return;          // auction.php (a module) loads the functions above + the page helpers below, not this page
 if (isset($_GET['admin']) || isset($_GET['eg'])) {
     $GLOBALS['__eg_routed'] = true;
     if (!is_admin(current_user())) { http_response_code(403); exit('The EVOTE site-wallet admin is for the Desk: sign in to Escaro as the Desk first.'); }
@@ -1046,6 +1064,7 @@ function masthead(): void { $u=current_user(); $site=setting('site_name','Escaro
     <span class="chip"><span class="dot"></span><span id="utc-clock">--:-- UTC</span></span>
     <span class="chip">AES-256-GCM</span>
     <a class="nlink" href="<?=esc(app_url('page=verify'))?>">Verify</a>
+    <a class="nlink" href="auction.php">Auctions</a>
     <?php if ($u): ?>
       <a class="nlink" href="<?=esc(app_url())?>">Dashboard</a>
       <a class="nlink gold" href="<?=esc(app_url('page=new'))?>">+ New deal</a>
