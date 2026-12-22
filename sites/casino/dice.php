@@ -48,6 +48,7 @@ button.roll:disabled{opacity:.6}.result{font-size:64px;font-weight:900;text-alig
 .win{color:#5fdb7a}.lose{color:#ff6b6b}.msg{text-align:center;min-height:22px}table{width:100%;border-collapse:collapse;font-size:13px}
 td,th{padding:5px;border-bottom:1px solid #2a2a35;text-align:left}th{color:#999;font-weight:600}.text-green{color:#5fdb7a}.text-red{color:#ff6b6b}
 .fair{font-size:12px;color:#999;word-break:break-all}.fair strong{color:#ccc}
+.who{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;font-size:17px}.who .pl{color:#4fc3f7}.who b{color:#00e676;font-size:22px}
 </style>
 <?= cg_css() ?>
 </head><body>
@@ -55,12 +56,13 @@ td,th{padding:5px;border-bottom:1px solid #2a2a35;text-align:left}th{color:#999;
 <div class="wrap">
 <h1>🎲 Classic Dice</h1>
 <div class="card">
+ <div class="who"><span class="pl">Player: <?= htmlspecialchars($user['username']) ?></span><span>Balance: <b id="bal"><?= number_format($user['balance'], 2, '.', '') ?></b> chips</span></div>
  <div class="result" id="res">--.--</div><div class="msg" id="msg">Roll under your target to win.</div>
  <div class="row"><div><label>Bet (chips)</label><input type="number" id="bet" min="0.01" step="0.01" value="1"></div>
   <div><label>Roll under</label><input type="number" id="tgt" min="2" max="98" step="0.01" value="49.50"></div></div>
  <input type="range" id="slide" min="2" max="98" step="0.01" value="49.50" style="margin-top:10px">
  <div class="stats"><div class="stat"><b id="chance">49.50%</b><span>win chance</span></div><div class="stat"><b id="mult">2.0000×</b><span>payout</span></div>
-  <div class="stat"><b id="onwin">2.00</b><span>on a win</span></div><div class="stat"><b id="bal"><?= number_format($user['balance'], 2, '.', '') ?></b><span>your chips</span></div></div>
+  <div class="stat"><b id="onwin">2.00</b><span>on a win</span></div><div class="stat"><b id="profit">+1.00</b><span>profit on win</span></div></div>
  <button class="roll" id="roll">ROLL</button>
  <div class="fair" style="margin-top:8px">House edge <?= htmlspecialchars((string)$edge) ?>% · a win pays bet × <?= htmlspecialchars((string)(100 - $edge)) ?> ÷ target</div>
 </div>
@@ -72,7 +74,7 @@ const $ = id => document.getElementById(id); const EDGE = <?= json_encode($edge)
 function upd(from) { let t = parseFloat(from === 'slide' ? $('slide').value : $('tgt').value); if (!(t >= 2)) t = 2; if (t > 98) t = 98;
   if (from === 'slide') $('tgt').value = t.toFixed(2); else $('slide').value = t;
   const m = (100 - EDGE) / t, b = parseFloat($('bet').value) || 0;
-  $('chance').textContent = t.toFixed(2) + '%'; $('mult').textContent = m.toFixed(4) + '×'; $('onwin').textContent = (Math.floor(b * m * 100) / 100).toFixed(2); }
+  $('chance').textContent = t.toFixed(2) + '%'; $('mult').textContent = m.toFixed(4) + '×'; $('onwin').textContent = (Math.floor(b * m * 100) / 100).toFixed(2); $('profit').textContent = '+' + (Math.floor(b * m * 100) / 100 - b).toFixed(2); }
 $('slide').oninput = () => upd('slide'); $('tgt').oninput = () => upd('tgt'); $('bet').oninput = () => upd('tgt'); upd('tgt');
 $('roll').onclick = async () => { $('roll').disabled = true;
   try { const body = new URLSearchParams({action: 'roll', bet: $('bet').value, target: $('tgt').value});

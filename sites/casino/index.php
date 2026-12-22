@@ -20,6 +20,15 @@ const CASINO_GAMES = [   // file => [name, icon, one line]
 ];
 $mode = eg_mode();
 $player = eg_player(true);
+// can this casino reach the EVOTE site? (checked at most once a minute; practice chips work either way)
+function casino_evote_problem(): string {
+    $okAt = (int)(eg_meta_get('evote_ok_at') ?? 0); $failAt = (int)(eg_meta_get('evote_fail_at') ?? 0);
+    if (time() - $okAt < 60) return '';
+    if (time() - $failAt < 60) return (string)(eg_meta_get('evote_fail_msg') ?? '');
+    try { eg_evote('boot', []); eg_meta_set('evote_ok_at', (string)time()); return ''; }
+    catch (Throwable $e) { eg_meta_set('evote_fail_at', (string)time()); eg_meta_set('evote_fail_msg', $e->getMessage()); return $e->getMessage(); }
+}
+$evProblem = isset($_GET['feed']) ? '' : casino_evote_problem();
 if (isset($_GET['feed'])) {              // live feed: the latest wins in this mode, every game
     header('Content-Type: application/json'); header('Cache-Control: no-store');
     $q = cg_db()->prepare("SELECT player, game, bet, win, ts FROM cg_spins WHERE mode=? AND win>bet AND game<>'' ORDER BY id DESC LIMIT 15"); $q->execute([$mode]);
@@ -54,6 +63,13 @@ body{margin:0;background:radial-gradient(1200px 600px at 50% -200px,#2a2140,#0f0
 <h1><?= htmlspecialchars(CASINO_NAME) ?></h1>
 <p class="sub">One wallet for every game · provably fair · <?= $mode === 'practice' ? 'you are playing with free practice chips' : 'real EVOTE' ?></p>
 <?= cg_topbar($mode, eg_balance($player, $mode)) ?>
+<?php if ($evProblem !== ''): ?>
+<div style="max-width:900px;margin:0 auto 14px;background:#3a1d1d;border:1px solid #a33;border-radius:12px;padding:12px 16px;font-size:14px">
+ <b>Real EVOTE play is not available right now:</b> this casino can't reach the EVOTE site at <code><?= htmlspecialchars(EVOTE_URL) ?></code> (<?= htmlspecialchars($evProblem) ?>).
+ Set <code>EVOTE_URL</code> in <code>casino-settings.php</code> to the full address of your EVOTE index.php as this server sees it - for example
+ <code>http://localhost/index.php</code> when EVOTE is at the top of this server and the casino in <code>/casino/</code>. Practice chips still work.
+</div>
+<?php endif; ?>
 <div class="layout">
  <div class="tiles">
 <?php foreach (CASINO_GAMES as $f => [$name, $ic, $line]): ?>
