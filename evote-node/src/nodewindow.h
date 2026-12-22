@@ -12,6 +12,13 @@ public:
 
     // actions used by the buttons (and by the GUI test)
     bool openWalletJson(const QByteArray &json, const QString &pass);
+    // paper bills, checked against THIS node's ledger copy (works when the website / bills site is down)
+    bool readBill(const QString &text);            // back of a cold wallet bill, a voucher (bill), or a site bill code
+    bool readBillImage(const QString &path);       // the same from a photo / scan of the QR
+    int sweepBill(const QString &code);            // cold wallet bill -> the open wallet (returns coins moved)
+    int submitVoucher();                           // a voucher made out to the open wallet
+    QString billKind;                              // cold | voucher | site | front | "" (nothing usable)
+    QLabel *billInfo = nullptr; QLineEdit *billCode = nullptr, *billKeyEdit = nullptr; QPushButton *billGo = nullptr;
     QByteArray createWallet(const QString &label, const QString &pass);
     void tickCoins(int n);
     bool pickWeight(qint64 w);

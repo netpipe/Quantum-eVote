@@ -763,5 +763,20 @@ static bool decodeQRImage(const QImage &img, QByteArray &out) {
 } // namespace
 
 namespace qrdec {
-bool decodeImage(const QImage &img, QByteArray &out) { return decodeQRImage(img, out); }
+// A whole page (a scan, or a photo with a lot around the code) can hide a dense code among the other print:
+// if the whole picture gives nothing, look again in overlapping parts of it (halves, then a 3 x 3 grid of
+// half-size windows). Only runs when the normal read failed, so codes that read today are not affected.
+bool decodeImage(const QImage &img, QByteArray &out) {
+    if (decodeQRImage(img, out)) return true;
+    const int w = img.width(), h = img.height();
+    if (w < 200 || h < 200) return false;
+    QVector<QRect> parts{QRect(0, 0, w / 2 + w / 8, h), QRect(w / 2 - w / 8, 0, w - (w / 2 - w / 8), h), QRect(0, 0, w, h / 2 + h / 8), QRect(0, h / 2 - h / 8, w, h - (h / 2 - h / 8))};
+    for (int gy = 0; gy < 3; ++gy) for (int gx = 0; gx < 3; ++gx) parts << QRect(gx * w / 4, gy * h / 4, w / 2, h / 2);
+    QElapsedTimer t; t.start();
+    for (const QRect &r : parts) {
+        if (decodeQRImage(img.copy(r), out)) return true;
+        if (t.elapsed() > 8000) break;               // keep the window responsive
+    }
+    return false;
+}
 }

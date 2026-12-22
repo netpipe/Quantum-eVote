@@ -1,0 +1,593 @@
+--- index.php.before-step3	2026-12-22 21:21:21.740481303 +0000
++++ index.php	2026-12-22 21:44:52.037618891 +0000
+@@ -72,6 +72,15 @@
+         $db->exec("CREATE TABLE IF NOT EXISTS wbills (serial TEXT PRIMARY KEY, batch_id INTEGER NOT NULL, addr TEXT NOT NULL, amount INTEGER NOT NULL,
+                    created INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', swept_at INTEGER);
+                    CREATE INDEX IF NOT EXISTS idx_wbills_batch ON wbills(batch_id); CREATE INDEX IF NOT EXISTS idx_wbills_addr ON wbills(addr);");
++        foreach (["ALTER TABLE wbills ADD COLUMN codemode TEXT NOT NULL DEFAULT 'hidden'",   // hidden | open (printed openly) | mature
++                  'ALTER TABLE wbills ADD COLUMN mature_at INTEGER NOT NULL DEFAULT 0',          // mature: the code is shown on the check page from then
++                  'ALTER TABLE wbills ADD COLUMN code TEXT'] as $sql) {                          // kept ONLY for maturing bills (never the key)
++            try { $db->exec($sql); } catch (Throwable $e) { /* already there */ }
++        }
++        // voucher bills: signed transfer lines from the printer's OWN wallet to this site, printed as a QR (nothing deposited)
++        $db->exec("CREATE TABLE IF NOT EXISTS vbills (serial TEXT PRIMARY KEY, lhash TEXT UNIQUE NOT NULL, player TEXT NOT NULL, signer TEXT NOT NULL,
++                   lines TEXT NOT NULL, amount INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
++                   redeemed_by TEXT, redeemed_at INTEGER);");
+         $db->exec('CREATE TABLE IF NOT EXISTS bill_scans (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, serial TEXT, state TEXT NOT NULL, ip TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS idx_bill_scans_ts ON bill_scans(ts);');
+         $done = true;
+@@ -118,18 +127,19 @@
+ /* ---- cold wallet bills ---- */
+ // The bill's key is written into a standard EVOTE wallet file (v3: PBKDF2-SHA256 -> HMAC keystream + HMAC tag,
+ // byte-compatible with the Lite Wallet and the website wallet) locked with the short code printed under a cover.
+-function bill_wallet_file(string $seed, string $pub, string $code): string {
++function bill_wallet_file(string $seed, string $pub, string $code, bool $withCode = false): string {   // withCode: 'open' bills carry their code in the QR too
+     $salt = random_bytes(16); $nonce = random_bytes(16); $iter = 20000;      // the code is random (~50 bits), so fewer rounds are fine
+     $dk = hash_pbkdf2('sha256', $code, $salt, $iter, 64, true); $kE = substr($dk, 0, 32); $kM = substr($dk, 32);
+     $plain = json_encode(['seed' => bin2hex($seed), 'pub' => $pub, 'label' => 'EVOTE bill', 'created' => time()], JSON_UNESCAPED_SLASHES);
+     $ct = ''; for ($i = 0, $n = 0; $i < strlen($plain); $i += 32, $n++) $ct .= substr($plain, $i, 32) ^ substr(hash_hmac('sha256', 'ks3' . $nonce . pack('N', $n), $kE, true), 0, min(32, strlen($plain) - $i));
+     $tag = hash_hmac('sha256', 'evote-wallet-v3' . $salt . $nonce . $ct, $kM, true);
+     return json_encode(['format' => 'evote-wallet', 'version' => 3, 'pub' => $pub, 'kdf' => ['alg' => 'pbkdf2-hmac-sha256', 'salt' => base64_encode($salt), 'iter' => $iter],
+-                        'nonce' => base64_encode($nonce), 'ct' => base64_encode($ct), 'tag' => base64_encode($tag)], JSON_UNESCAPED_SLASHES);
++                        'nonce' => base64_encode($nonce), 'ct' => base64_encode($ct), 'tag' => base64_encode($tag)] + ($withCode ? ['code' => $code] : []), JSON_UNESCAPED_SLASHES);
+ }
+ function bill_wallet_open(string $json, string $code): array {         // -> ['sk' => ..., 'pub' => address]
+     $f = json_decode(trim($json), true);
+     if (!is_array($f) || ($f['format'] ?? '') !== 'evote-wallet' || (int)($f['version'] ?? 0) !== 3) throw new EgError('that is not the wallet code from the back of a cold wallet bill');
++    if (trim($code) === '' && is_string($f['code'] ?? null)) $code = $f['code'];      // a bill printed with its code in the open
+     $code = strtoupper(preg_replace('/[\s-]/', '', $code) ?? '');
+     $salt = base64_decode((string)($f['kdf']['salt'] ?? ''), true); $nonce = base64_decode((string)($f['nonce'] ?? ''), true);
+     $ct = base64_decode((string)($f['ct'] ?? ''), true); $tag = base64_decode((string)($f['tag'] ?? ''), true); $iter = (int)($f['kdf']['iter'] ?? 0);
+@@ -147,7 +157,13 @@
+     $serial = strtoupper(preg_replace('/[\s-]/', '', $serial) ?? '');
+     $q = bills_db()->prepare('SELECT * FROM wbills WHERE serial=?'); $q->execute([$serial]); $w = $q->fetch(PDO::FETCH_ASSOC);
+     if (!$w) { bill_log_scan($serial, 'unknown'); return ['valid' => false, 'state' => 'unknown', 'msg' => 'No cold wallet bill with this serial was printed here.']; }
+-    $out = ['serial' => bill_fmt_serial($w['serial']), 'amount' => eg_fmt((int)$w['amount']), 'issued' => (int)$w['created'], 'addr' => $w['addr'], 'kind' => 'wallet'];
++    $out = ['serial' => bill_fmt_serial($w['serial']), 'amount' => eg_fmt((int)$w['amount']), 'issued' => (int)$w['created'], 'addr' => $w['addr'], 'kind' => 'wallet',
++            'codemode' => (string)($w['codemode'] ?? 'hidden')];
++    if ($out['codemode'] === 'mature') {                 // the code is released here on its date (the key itself is only on the paper)
++        $out['mature_at'] = (int)$w['mature_at'];
++        if (time() >= (int)$w['mature_at']) { $out['code'] = (string)$w['code']; $out['note'] = 'Matured on ' . gmdate('Y-m-d', (int)$w['mature_at']) . ': the code for the back is ' . $w['code'] . '.'; }
++        else $out['note'] = 'Locked until ' . gmdate('Y-m-d', (int)$w['mature_at']) . ' UTC: the code for the back appears on this page then.';
++    } elseif ($out['codemode'] === 'open') $out['note'] = 'Its code is printed openly on the back: whoever holds the bill can take the coins.';
+     try { $b = eg_evote('balance', ['pub' => $w['addr']]); }
+     catch (Throwable $e) { return $out + ['valid' => false, 'state' => 'offline', 'msg' => 'The EVOTE ledger could not be reached just now (' . $e->getMessage() . '). The Lite Wallet can check this bill offline from its ledger copy.']; }
+     $have = (int)($b['weight'] ?? 0) * EG_M; $out['holds'] = eg_fmt($have);
+@@ -434,10 +450,10 @@
+ /* Cold wallet bills: every bill gets a fresh key and real coins sent to its own address. The coins for the
+    whole job are planned from one snapshot first, so a job is funded completely or not started. The keys
+    only ever exist in this request and in the PDF it returns - nothing is stored that could spend them. */
+-function bill_print_wallet(int $denom, int $count, int $fee): array {
++function bill_print_wallet(int $denom, int $count, int $fee, string $mode = 'hidden', int $matureAt = 0): array {
+     if ($denom % EG_M !== 0) throw new EgError('cold wallet bills hold real coins, and coins are whole EVOTE - pick 1 or more');
+     $w = intdiv($denom, EG_M); $cost = $count * ($denom + $fee);
+-    return eg_lock(function () use ($denom, $w, $count, $fee, $cost) {
++    return eg_lock(function () use ($denom, $w, $count, $fee, $cost, $mode, $matureAt) {
+         $p = eg_player(); if (!$p) throw new EgError('no wallet - reload the page');
+         $key = eg_site_key(); if (!$key) throw new EgError('the site wallet is not loaded');
+         if ((int)$p['balance'] < $cost) throw new EgError('not enough balance: ' . $count . ' bill(s) cost ' . eg_fmt($cost) . ' weight - deposit first');
+@@ -455,12 +471,13 @@
+             if ($u->rowCount() !== 1) throw new EgError('not enough balance - deposit first');
+             $db->prepare('INSERT INTO bill_batches(player,denom,count,fee,layout,base_url,created,kind) VALUES(?,?,?,?,?,?,?,?)')->execute([$p['id'], $denom, $count, $fee, 'large', $base, time(), 'wallet']);
+             $bid = (int)$db->lastInsertId();
+-            $ins = $db->prepare('INSERT INTO wbills(serial,batch_id,addr,amount,created,status) VALUES(?,?,?,?,?,?)');
++            $ins = $db->prepare('INSERT INTO wbills(serial,batch_id,addr,amount,created,status,codemode,mature_at,code) VALUES(?,?,?,?,?,?,?,?,?)');
+             foreach ($plans as $plan) {
+                 $seed = random_bytes(32); $kp = sodium_crypto_sign_seed_keypair($seed); $addr = eg_pub_id_from_raw(sodium_crypto_sign_publickey($kp));
+                 $serial = bill_new_serial(); $code = bill_new_code();
+-                $ins->execute([$serial, $bid, $addr, $denom, time(), 'pending']);
+-                $items[] = ['serial' => $serial, 'addr' => $addr, 'code' => $code, 'wallet' => bill_wallet_file($seed, $addr, $code), 'plan' => $plan, 'issued' => time()];
++                $ins->execute([$serial, $bid, $addr, $denom, time(), 'pending', $mode, $matureAt, $mode === 'mature' ? $code : null]);
++                $items[] = ['serial' => $serial, 'addr' => $addr, 'code' => $code, 'wallet' => bill_wallet_file($seed, $addr, $code, $mode === 'open'), 'plan' => $plan,
++                            'issued' => time(), 'mode' => $mode, 'mature' => $matureAt];
+                 sodium_memzero($seed);
+             }
+             $db->commit();
+@@ -507,7 +524,7 @@
+                         $tx = $x + $w * 0.075;
+                         $ops .= pdf_text('F2', $h * 0.13, $tx, $y + $h * 0.70, 'EVOTE', $teal);
+                         $ops .= pdf_text('F2', $h * 0.30, $tx, $y + $h * 0.36, $amount, $teal);
+-                        $ops .= pdf_text('F1', $h * 0.05, $tx, $y + $h * 0.24, 'COLD WALLET BILL - REAL COINS ON THE BILL', $red);
++                        $ops .= pdf_text('F1', $h * 0.05, $tx, $y + $h * 0.24, ($b['mode'] ?? '') === 'mature' ? 'COLD WALLET BILL - MATURES ' . gmdate('Y-m-d', (int)$b['mature']) : 'COLD WALLET BILL - REAL COINS ON THE BILL', $red);
+                         $ops .= pdf_text('F1', $h * 0.045, $tx, $y + $h * 0.155, 'Issued ' . gmdate('Y-m-d', (int)$b['issued']) . ($host !== '' ? ' - check: ' . $host : ''), '0.25 0.25 0.25');
+                     }
+                 } else {
+@@ -516,15 +533,26 @@
+                     $qs = $h * 0.9; $ops .= pdf_qr($b['wallet'], $x + $w * 0.02, $y + ($h - $qs) / 2, $qs, 'M');
+                     $tx = $x + $w * 0.02 + $qs + $w * 0.02;
+                     $ops .= pdf_text('F2', $h * 0.065, $tx, $y + $h * 0.84, 'COLD WALLET - ' . $amount . ' EVOTE', $teal);
+-                    $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.75, 'The QR on the left holds the key, locked', '0.2 0.2 0.2');
+-                    $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.69, 'with this code (cover it - sticker or fold):', '0.2 0.2 0.2');
+-                    $cw = $w - ($tx - $x) - $w * 0.04;
+-                    $ops .= '0.95 0.92 0.85 rg ' . $red . ' RG 1.2 w ' . pn($tx) . ' ' . pn($y + $h * 0.47) . ' ' . pn($cw) . ' ' . pn($h * 0.17) . " re B\n";
+-                    $ops .= pdf_text('F3', $h * 0.09, $tx + $cw / 2, $y + $h * 0.515, $b['code'], '0 0 0', true);
+-                    $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.37, 'To take the coins: EVOTE Lite Wallet > QR codes >', '0.2 0.2 0.2');
+-                    $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.315, 'read this QR, type the code above (works offline),', '0.2 0.2 0.2');
+-                    $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.26, 'or the bills site: "Sweep a cold wallet bill".', '0.2 0.2 0.2');
+-                    $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.175, 'Anyone with this side AND the code can take them.', $red);
++                    $mode = $b['mode'] ?? 'hidden'; $cw = $w - ($tx - $x) - $w * 0.04; $g = '0.2 0.2 0.2';
++                    if ($mode === 'mature') {
++                        $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.75, 'The QR on the left holds the key, locked with a', $g);
++                        $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.69, 'code that is NOT on this bill. It matures on:', $g);
++                        $ops .= '0.92 0.95 0.94 rg ' . $teal . ' RG 1.2 w ' . pn($tx) . ' ' . pn($y + $h * 0.47) . ' ' . pn($cw) . ' ' . pn($h * 0.17) . " re B\n";
++                        $ops .= pdf_text('F2', $h * 0.085, $tx + $cw / 2, $y + $h * 0.515, gmdate('Y-m-d', (int)$b['mature']) . ' UTC', '0 0 0', true);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.37, 'From that day the check page (scan the front) shows', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.315, 'the code. Then: Lite Wallet > QR codes, or the bills', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.26, 'site: "Sweep a cold wallet bill". Value: check any time.', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.175, 'Keep this side safe: it is the key once the code is out.', $red);
++                    } else {
++                        $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.75, $mode === 'open' ? 'The QR on the left holds the key. Its code is' : 'The QR on the left holds the key, locked', $g);
++                        $ops .= pdf_text('F1', $h * 0.043, $tx, $y + $h * 0.69, $mode === 'open' ? 'printed openly - this bill works like cash:' : 'with this code (cover it - sticker or fold):', $g);
++                        $ops .= ($mode === 'open' ? '0.97 0.97 0.97 rg 0.4 0.4 0.4 RG' : '0.95 0.92 0.85 rg ' . $red . ' RG') . ' 1.2 w ' . pn($tx) . ' ' . pn($y + $h * 0.47) . ' ' . pn($cw) . ' ' . pn($h * 0.17) . " re B\n";
++                        $ops .= pdf_text('F3', $h * 0.09, $tx + $cw / 2, $y + $h * 0.515, $b['code'], '0 0 0', true);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.37, 'To take the coins: EVOTE Lite Wallet > QR codes >', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.315, 'read this QR, type the code above (works offline),', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.26, 'or the bills site: "Sweep a cold wallet bill".', $g);
++                        $ops .= pdf_text('F1', $h * 0.04, $tx, $y + $h * 0.175, $mode === 'open' ? 'Whoever holds this bill can take the coins.' : 'Anyone with this side AND the code can take them.', $red);
++                    }
+                     $ops .= pdf_text('F3', $h * 0.04, $tx, $y + $h * 0.09, $serial, '0.3 0.3 0.3');
+                 }
+                 $ops .= '0.6 0.6 0.6 RG 0.4 w ' . pn($x) . ' ' . pn($y) . ' ' . pn($w) . ' ' . pn($h) . " re S\n";
+@@ -535,6 +563,156 @@
+     return $pdf->output();
+ }
+ 
++
++/* ---------------- voucher bills ----------------
++   Printed from the person's OWN EVOTE wallet: signed transfer lines of their coins, made out to this site's
++   address, printed as a QR. Nothing is deposited when printing; the coins move when someone redeems the bill,
++   and the redeemer gets the value here. Anyone can check it (also offline, with the EVOTE node against its
++   ledger copy). Until it is redeemed, the printer could still spend those coins elsewhere - the check says so.
++   Transfer lines live at most 30 days on the ledger, so a voucher bill is valid for up to 30 days. Post-quantum
++   (E2) lines are ~5 KB and don't fit in a QR: voucher bills use coins at a classic address. */
++const VBILL_MAX_COINS   = 3;          // coins per voucher bill (one QR, error correction M)
++const VBILL_MAX_PAYLOAD = 2300;       // characters in the back QR (version 40-M holds 2331)
++function vbill_lines_from($v): array {         // voucher JSON / #rawtx= or #voucher= link / raw lines -> [line => fields] made out to this site
++    $raw = [];
++    if (is_string($v)) {
++        $t = trim($v);
++        if (preg_match('/#(rawtx|voucher)=(.+)$/s', $t, $m)) { $t = rawurldecode($m[2]); $v = $m[1] === 'voucher' ? json_decode($t, true) : $t; }
++        elseif ($t !== '' && $t[0] === '{') $v = json_decode($t, true);
++    }
++    if (is_array($v)) { foreach ((array)($v['lines'] ?? []) as $l) if (is_string($l)) $raw[] = $l; }
++    elseif (is_string($v)) $raw = preg_split('/\s+(?=SIGNED_)/', trim($v)) ?: [];
++    $site = eg_site_addr(); $out = [];
++    foreach ($raw as $l) {
++        $l = trim((string)$l);
++        if (strncmp($l, 'SIGNED_TRANSFER|2|', 18) === 0) throw new EgError('these are post-quantum (E2) lines - about 5 KB each, too big for a QR. Voucher bills need coins at your classic EVOTE address: send them there first, or print a site / cold wallet bill.');
++        if (strncmp($l, 'SIGNED_TRANSFER|1|', 18) !== 0) continue;
++        $p = explode('|', $l);
++        if (count($p) === 10 && $p[6] === $site) $out[$l] = $p;
++    }
++    return $out;
++}
++function vbill_payload(array $lines, string $base): string { return $base . '?vr=1#rawtx=' . rawurlencode(implode("\n", array_keys($lines))); }
++function vbill_lhash(array $lines): string { $k = array_keys($lines); sort($k); return hash('sha256', implode("\n", $k)); }
++function vbill_status(array $lines): array {    // -> state active|redeemed|spent|expired|forged|unreadable, msg, amount, expires, signer
++    if (!$lines) return ['valid' => false, 'state' => 'unreadable', 'msg' => 'No signed transfer to this site\'s address in it.'];
++    $signer = null; $amt = 0; $exp = PHP_INT_MAX; $toks = [];
++    foreach ($lines as $l => $p) {
++        $raw = eg_raw_from_pub_id($p[2]); $sig = base64_decode($p[9], true);
++        if ($raw === null || $sig === false || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !ctype_digit($p[7]) || !ctype_digit($p[8])
++            || !sodium_crypto_sign_verify_detached($sig, substr($l, 0, (int)strrpos($l, '|')), $raw))
++            return ['valid' => false, 'state' => 'forged', 'msg' => 'A signature does not match: NOT a genuine voucher.'];
++        if ($signer !== null && $signer !== $p[2]) return ['valid' => false, 'state' => 'unreadable', 'msg' => 'All coins on one voucher bill must come from the same wallet.'];
++        $signer = $p[2]; $amt += (int)$p[7]; $exp = min($exp, (int)$p[8]); $toks[$p[5]] = [(int)$p[7], hash('sha256', $l)];
++    }
++    $out = ['amount' => eg_fmt($amt * EG_M), 'expires' => $exp, 'signer' => $signer, 'coins' => count($toks)];
++    $hist = eg_evote('history', ['tokens' => array_keys($toks)])['lines'] ?? [];
++    $onLedger = array_flip(array_map(fn($x) => hash('sha256', trim((string)$x)), $hist));
++    $own = []; foreach (eg_evote('balance', ['pub' => $signer])['coins'] ?? [] as $c) $own[$c['hash']] = (int)$c['amount'];
++    $red = 0; $gone = 0;
++    foreach ($toks as $tok => [$a, $h]) { if (isset($onLedger[$h])) $red++; elseif (($own[$tok] ?? -1) !== $a) $gone++; }
++    if ($red === count($toks)) return $out + ['valid' => false, 'state' => 'redeemed', 'msg' => 'Already redeemed: its coins are on the ledger with this site.'];
++    if ($red || $gone) return $out + ['valid' => false, 'state' => 'spent', 'msg' => 'Not worth its amount any more: ' . ($gone ? 'the printer spent some of these coins elsewhere.' : 'part of it was redeemed already.')];
++    if (time() > $exp) return $out + ['valid' => false, 'state' => 'expired', 'msg' => 'Expired on ' . gmdate('Y-m-d H:i', $exp) . ' UTC (signed transfers live up to 30 days).'];
++    return $out + ['valid' => true, 'state' => 'active', 'msg' => 'Genuine and not redeemed yet: ' . eg_fmt($amt * EG_M) . ' EVOTE, valid until ' . gmdate('Y-m-d H:i', $exp)
++        . ' UTC. Until someone redeems it, the printer could still spend these coins elsewhere - redeem it soon after you receive it.'];
++}
++function vbill_row(string $serial): ?array {
++    $serial = strtoupper(preg_replace('/[\s-]/', '', $serial) ?? '');
++    $q = bills_db()->prepare('SELECT * FROM vbills WHERE serial=?'); $q->execute([$serial]); $r = $q->fetch(PDO::FETCH_ASSOC); return $r ?: null;
++}
++function vbill_check_row(array $r): array {
++    $lines = vbill_lines_from(implode("\n", json_decode($r['lines'], true) ?: []));
++    $st = vbill_status($lines);
++    if ($st['state'] !== 'active' && $st['state'] !== $r['status'] && in_array($st['state'], ['redeemed', 'spent', 'expired'], true))
++        bills_db()->prepare('UPDATE vbills SET status=? WHERE serial=?')->execute([$st['state'], $r['serial']]);
++    if (!$st['valid']) bill_log_scan($r['serial'], $st['state']);
++    return ['serial' => bill_fmt_serial($r['serial']), 'issued' => (int)$r['created'], 'kind' => 'voucher'] + $st;
++}
++function vbill_pdf(array $v, string $payload, string $base): string {
++    $L = BILL_LAYOUTS['large']; $w = $L['w']; $h = $L['h'];
++    $x = (BILL_PAGE_W - $w) / 2; $y = BILL_PAGE_H - $h - 40;
++    $pdf = new BillPDF();
++    [$fj, $fBuilt] = bill_template((int)$v['amount'], 'front'); $fid = $pdf->image($fj);
++    $amount = eg_fmt((int)$v['amount']); $host = (string)(parse_url($base, PHP_URL_HOST) ?: ''); $serial = bill_fmt_serial($v['serial']);
++    $teal = '0.07 0.345 0.33'; $red = '0.6 0.1 0.1'; $g = '0.2 0.2 0.2'; $until = gmdate('Y-m-d', (int)$v['expires']);
++    $ops = 'q ' . pn($w) . ' 0 0 ' . pn($h) . ' ' . pn($x) . ' ' . pn($y) . " cm /TF Do Q\n";
++    $pw = $w * 0.31; $px = $x + $w - $pw - $w * 0.045; $py = $y + $h * 0.1; $ph = $h * 0.8;
++    $ops .= '1 1 1 rg ' . $teal . ' RG 0.8 w ' . pn($px) . ' ' . pn($py) . ' ' . pn($pw) . ' ' . pn($ph) . " re B\n";
++    $qs = min($pw * 0.9, $ph * 0.74); $ops .= pdf_qr($base . '?vb=' . $v['serial'], $px + ($pw - $qs) / 2, $py + $ph - $qs - ($pw - $qs) / 2, $qs);
++    $ops .= pdf_text('F2', $h * 0.062, $px + $pw / 2, $py + $ph * 0.12, $amount . ' EVOTE', $teal, true);
++    $ops .= pdf_text('F3', $h * 0.042, $px + $pw / 2, $py + $ph * 0.03, $serial, '0 0 0', true);
++    if ($fBuilt) {
++        $tx = $x + $w * 0.075;
++        $ops .= pdf_text('F2', $h * 0.13, $tx, $y + $h * 0.70, 'EVOTE', $teal);
++        $ops .= pdf_text('F2', $h * 0.30, $tx, $y + $h * 0.36, $amount, $teal);
++        $ops .= pdf_text('F1', $h * 0.05, $tx, $y + $h * 0.24, 'VOUCHER BILL - VALID UNTIL ' . $until, $red);
++        $ops .= pdf_text('F1', $h * 0.045, $tx, $y + $h * 0.155, 'Issued ' . gmdate('Y-m-d', (int)$v['created']) . ($host !== '' ? ' - check: ' . $host : ''), '0.25 0.25 0.25');
++    }
++    $ops .= '0.6 0.6 0.6 RG 0.4 w ' . pn($x) . ' ' . pn($y) . ' ' . pn($w) . ' ' . pn($h) . " re S\n";
++    $pdf->page($ops, ['TF' => $fid]);
++    $ops = '1 1 1 rg ' . pn($x) . ' ' . pn($y) . ' ' . pn($w) . ' ' . pn($h) . " re f\n";
++    $qs = $h * 0.94; $ops .= pdf_qr($payload, $x + $w * 0.015, $y + ($h - $qs) / 2, $qs, 'M');
++    $tx = $x + $w * 0.015 + $qs + $w * 0.02;
++    $ops .= pdf_text('F2', $h * 0.065, $tx, $y + $h * 0.84, 'VOUCHER - ' . $amount . ' EVOTE', $teal);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.74, 'The QR on the left is a signed transfer of the', $g);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.68, 'printer\'s coins to ' . ($host ?: 'the bills site') . '. Scan it to redeem', $g);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.62, 'the value into your wallet on the bills site.', $g);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.52, 'Offline: EVOTE node > Wallet > Paper bills.', $g);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.36, 'Worth its amount only until it is redeemed, the', $red);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.30, 'printer spends those coins, or ' . $until . ' (expiry).', $red);
++    $ops .= pdf_text('F1', $h * 0.042, $tx, $y + $h * 0.24, 'Check the front before you accept it.', $red);
++    $ops .= pdf_text('F3', $h * 0.04, $tx, $y + $h * 0.09, $serial, '0.3 0.3 0.3');
++    $ops .= '0.6 0.6 0.6 RG 0.4 w ' . pn($x) . ' ' . pn($y) . ' ' . pn($w) . ' ' . pn($h) . " re S\n";
++    $pdf->page($ops, []);
++    return $pdf->output();
++}
++
++
++/* Camera / photo QR reader for the bill pages. Phones and laptops: the camera needs an https page (or localhost). */
++const BILL_SCAN_JS = <<<'JS'
++async function billQrLib() { if (window.jsQR) return true; return new Promise(res => { const s = document.createElement('script'); s.src = '?js=jsqr'; s.onload = () => res(!!window.jsQR); s.onerror = () => res(false); document.head.appendChild(s); }); }
++async function billQrFromCanvas(c) { await billQrLib(); if (!window.jsQR) return null; const g = c.getContext('2d'); const d = g.getImageData(0, 0, c.width, c.height); const r = jsQR(d.data, d.width, d.height, { inversionAttempts: 'attemptBoth' }); return r ? r.data : null; }
++async function billScan(onText) {
++  const ov = document.createElement('div'); ov.className = 'scanov';
++  ov.innerHTML = '<div class="scanbox"><video playsinline muted></video><div class="tiny" data-m>Point the camera at the QR code…</div>'
++    + '<div style="display:flex;gap:8px;justify-content:center;margin-top:8px"><label class="btn" style="margin:0">Use a photo<input type="file" accept="image/*" capture="environment" style="display:none"></label><button class="btn" type="button" data-x>Cancel</button></div></div>';
++  document.body.appendChild(ov);
++  const v = ov.querySelector('video'), msg = ov.querySelector('[data-m]'); let stream = null, done = false;
++  const stop = () => { done = true; if (stream) stream.getTracks().forEach(t => t.stop()); ov.remove(); };
++  const found = t => { stop(); onText(String(t).trim()); };
++  ov.querySelector('[data-x]').onclick = stop;
++  ov.querySelector('input[type=file]').onchange = async e => {
++    const f = e.target.files[0]; if (!f) return; msg.textContent = 'Reading the photo…';
++    const img = new Image(); img.src = URL.createObjectURL(f); await img.decode().catch(() => {});
++    const c = document.createElement('canvas'); const k = Math.min(1, 1600 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
++    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k); c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
++    const t = await billQrFromCanvas(c); if (t) found(t); else msg.textContent = 'No QR code found in that photo - try a sharper, closer one.'; };
++  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.textContent = 'This browser has no camera access here' + (location.protocol !== 'https:' ? ' (the camera needs an https page)' : '') + ' - use a photo instead.'; return; }
++  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); }
++  catch (e) { msg.textContent = 'No camera: ' + (location.protocol !== 'https:' && location.hostname !== 'localhost' ? 'it only works on an https page. ' : '') + (e.message || e) + ' - use a photo instead.'; return; }
++  v.srcObject = stream; await v.play().catch(() => {});
++  let det = null;
++  try { if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
++  if (!det && !(await billQrLib())) { msg.textContent = 'The QR reader (jsqr.js) is missing on this site - use your phone camera app instead.'; return; }
++  const c = document.createElement('canvas');
++  const tick = async () => {
++    if (done) return;
++    if (v.videoWidth) {
++      try {
++        if (det) { const r = await det.detect(v); if (r.length) return found(r[0].rawValue); }
++        else { c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0); const t = await billQrFromCanvas(c); if (t) return found(t); }
++      } catch (e) {}
++    }
++    setTimeout(tick, 180);
++  };
++  tick();
++}
++JS;
++const BILL_SCAN_CSS = '.scanov{position:fixed;inset:0;background:rgba(0,0,0,.82);z-index:9999;display:flex;align-items:center;justify-content:center}'
++    . '.scanbox{background:#111a1d;border:1px solid #2b3b40;border-radius:12px;padding:12px;width:min(92vw,520px);text-align:center;color:#dfe8ea}'
++    . '.scanbox video{width:100%;border-radius:8px;background:#000;max-height:60vh}';
++
+ /* ---------------- API: ?b=<action> ---------------- */
+ function bill_admin_guard(): void {
+     if ($w = eg_admin_wait()) eg_fail('too many wrong admin attempts from your address - try again in ' . ceil($w / 60) . ' min', 429);
+@@ -578,7 +756,8 @@
+             eg_out(['ok' => true, 'denoms' => array_map('eg_fmt', bill_denoms()), 'fee' => eg_fmt(bill_fee()), 'max' => (int)bill_setting('max'),
+                     'paused' => bill_setting('paused') === '1', 'ready' => eg_ready(), 'balance' => eg_fmt((int)$p['balance']),
+                     'layouts' => array_map(fn($l) => $l['label'], BILL_LAYOUTS), 'batches' => bill_batches_view('b.player=?', [$p['id']]),
+-                    'maxdays' => (int)bill_setting('maxdays'), 'faucet' => bill_faucet() ? eg_fmt(bill_faucet()) : null, 'fcap' => (int)bill_setting('fcap')]);
++                    'maxdays' => (int)bill_setting('maxdays'), 'faucet' => bill_faucet() ? eg_fmt(bill_faucet()) : null, 'fcap' => (int)bill_setting('fcap'),
++                    'site_addr' => eg_site_addr(), 'vmax' => VBILL_MAX_COINS, 'bill_pk' => bill_pk_hex()]);
+         }
+         case 'print': {
+             if (bill_setting('paused') === '1') throw new EgError('printing is paused by the admin');
+@@ -588,7 +767,14 @@
+             $count = (int)($in['count'] ?? 0); $max = (int)bill_setting('max');
+             if ($count < 1 || $count > $max) throw new EgError("print 1 to $max bills at a time");
+             if (($in['kind'] ?? 'site') === 'wallet') {
+-                $r = bill_print_wallet($denom, $count, bill_fee());
++                $mode = (string)($in['codemode'] ?? 'hidden'); if (!in_array($mode, ['hidden', 'open', 'mature'], true)) throw new EgError('unknown code option');
++                $mat = 0;
++                if ($mode === 'mature') {
++                    $md = (int)($in['mature_days'] ?? 0); $maxd = max(1, (int)bill_setting('maxdays'));
++                    if ($md < 1 || $md > $maxd) throw new EgError("matures in: 1 to $maxd days");
++                    $mat = bill_day() + $md * 86400;            // the start of that UTC day
++                }
++                $r = bill_print_wallet($denom, $count, bill_fee(), $mode, $mat);
+                 eg_out(['ok' => $r['count'] > 0, 'kind' => 'wallet', 'balance' => eg_fmt((int)eg_player()['balance'])] + $r + ($r['count'] > 0 ? [] : ['err' => 'no bill could be funded: ' . $r['err']]));
+             }
+             $layout = (string)($in['layout'] ?? 'large'); if (!isset(BILL_LAYOUTS[$layout])) throw new EgError('unknown page layout');
+@@ -651,6 +837,8 @@
+         case 'wsweep': {                     // the coins on a cold wallet bill (back QR + code) -> this wallet on the site
+             bill_rate_limit();
+             $k = bill_wallet_open((string)($in['wallet'] ?? ''), (string)($in['code'] ?? ''));
++            $mq = bills_db()->prepare('SELECT codemode, mature_at FROM wbills WHERE addr=?'); $mq->execute([$k['pub']]); $mw = $mq->fetch(PDO::FETCH_ASSOC);
++            if ($mw && $mw['codemode'] === 'mature' && time() < (int)$mw['mature_at']) throw new EgError('this bill matures on ' . gmdate('Y-m-d', (int)$mw['mature_at']) . ' UTC - it can be swept from then');
+             $r = eg_lock(function () use ($k) {
+                 $p = eg_player(true); $site = eg_site_addr(); if ($site === '') throw new EgError('the site wallet is not set up yet');
+                 $coins = eg_evote('balance', ['pub' => $k['pub']])['coins'] ?? [];
+@@ -674,6 +862,69 @@
+             });
+             eg_out(['ok' => true, 'balance' => eg_fmt((int)eg_player()['balance'])] + $r);
+         }
++        case 'vcheck': {                     // a voucher bill: by serial (front QR) or by its lines (back QR)
++            bill_rate_limit();
++            if (($sn = (string)($in['serial'] ?? '')) !== '') {
++                $r = vbill_row($sn);
++                if (!$r) { bill_log_scan(strtoupper(preg_replace('/[\s-]/', '', $sn) ?? ''), 'unknown'); eg_out(['ok' => true, 'valid' => false, 'state' => 'unknown', 'msg' => 'No voucher bill with this serial was printed here.']); }
++                eg_out(['ok' => true] + vbill_check_row($r));
++            }
++            $lines = vbill_lines_from($in['voucher'] ?? '');
++            $st = vbill_status($lines);
++            $q = bills_db()->prepare('SELECT serial FROM vbills WHERE lhash=?'); $q->execute([vbill_lhash($lines)]); $sn = $q->fetchColumn();
++            eg_out(['ok' => true, 'kind' => 'voucher'] + ($sn ? ['serial' => bill_fmt_serial((string)$sn)] : []) + $st);
++        }
++        case 'vprint': {                     // print a voucher bill from a voucher the person made in their own wallet
++            bill_rate_limit();
++            if (bill_setting('paused') === '1') throw new EgError('printing is paused by the admin');
++            if (eg_site_addr() === '') throw new EgError('the site wallet is not set up yet');
++            $lines = vbill_lines_from($in['voucher'] ?? '');
++            if (!$lines) throw new EgError('no signed transfer to this site in it - make the voucher out to this site\'s address: ' . eg_site_addr());
++            if (count($lines) > VBILL_MAX_COINS) throw new EgError('at most ' . VBILL_MAX_COINS . ' coins fit on one voucher bill (one QR) - make several smaller vouchers');
++            $base = bill_base_url(); $payload = vbill_payload($lines, $base);
++            if (strlen($payload) > VBILL_MAX_PAYLOAD) throw new EgError('too much for one QR - use fewer coins');
++            $st = vbill_status($lines);
++            if (!$st['valid']) throw new EgError($st['msg']);
++            if ($st['expires'] - time() < 3600) throw new EgError('this voucher expires within the hour - make a new one');
++            $p = eg_player(true); $lh = vbill_lhash($lines); $db = bills_db();
++            $q = $db->prepare('SELECT * FROM vbills WHERE lhash=?'); $q->execute([$lh]); $row = $q->fetch(PDO::FETCH_ASSOC);
++            if (!$row) {
++                $row = ['serial' => bill_new_serial(), 'lhash' => $lh, 'player' => $p['id'], 'signer' => $st['signer'], 'lines' => json_encode(array_keys($lines), JSON_UNESCAPED_SLASHES),
++                        'amount' => (int)(eg_parse_amount($st['amount']) ?? 0), 'created' => time(), 'expires' => (int)$st['expires']];
++                $db->prepare('INSERT INTO vbills(serial,lhash,player,signer,lines,amount,created,expires) VALUES(?,?,?,?,?,?,?,?)')
++                   ->execute([$row['serial'], $lh, $row['player'], $row['signer'], $row['lines'], $row['amount'], $row['created'], $row['expires']]);
++            }
++            eg_out(['ok' => true, 'serial' => bill_fmt_serial($row['serial']), 'amount' => eg_fmt((int)$row['amount']), 'expires' => (int)$row['expires'],
++                    'pdf' => base64_encode(vbill_pdf($row, $payload, $base))]);
++        }
++        case 'vredeem': {                    // the back QR (the signed lines): the coins move to this site, the value into this wallet
++            bill_rate_limit();
++            $lines = vbill_lines_from($in['voucher'] ?? '');
++            if (!$lines) throw new EgError('scan the BACK of the voucher bill (the big QR) - the front only checks it');
++            $st = vbill_status($lines);
++            if (!$st['valid']) throw new EgError($st['msg']);
++            $r = eg_lock(function () use ($lines) {
++                $p = eg_player(true); $site = eg_site_addr();
++                $res = eg_evote('redeem', ['raw' => implode("\n", array_keys($lines))]);
++                $credit = 0; $db = bills_db(); $db->beginTransaction();
++                try {
++                    foreach ($res['items'] ?? [] as $it) {
++                        if (($it['status'] ?? '') !== 'deposited' || ($it['to'] ?? '') !== $site) continue;
++                        $ins = $db->prepare('INSERT OR IGNORE INTO eg_deposits(line_hash,player,weight,from_addr,ts) VALUES(?,?,?,?,?)');
++                        $ins->execute([$it['hash'], $p['id'], (int)$it['amount'], $it['from'], time()]);
++                        if ($ins->rowCount() === 1) $credit += (int)$it['amount'];
++                    }
++                    if ($credit > 0) {
++                        $db->prepare('UPDATE eg_players SET balance=balance+?, updated=? WHERE id=?')->execute([$credit * EG_M, time(), $p['id']]);
++                        $db->prepare("UPDATE vbills SET status='redeemed', redeemed_by=?, redeemed_at=? WHERE lhash=?")->execute([$p['id'], time(), vbill_lhash($lines)]);
++                    }
++                    $db->commit();
++                } catch (Throwable $e) { $db->rollBack(); throw $e; }
++                if ($credit === 0) throw new EgError('the ledger took none of the coins (' . implode('; ', array_map(fn($i) => ($i['status'] ?? '?') . (isset($i['err']) ? ': ' . $i['err'] : ''), $res['items'] ?? [])) . ')');
++                return ['credited' => eg_fmt($credit * EG_M)];
++            });
++            eg_out(['ok' => true, 'balance' => eg_fmt((int)eg_player()['balance'])] + $r);
++        }
+         case 'redeem': {                     // the bills' value goes into this wallet (withdraw it to an EVOTE address from the wallet drawer)
+             $list = $in['bills'] ?? [(string)($in['bill'] ?? '')];
+             if (!is_array($list) || !$list || count($list) > 100) throw new EgError('redeem 1 to 100 bills at a time');
+@@ -800,7 +1051,7 @@
+ /* ---------------- pages ---------------- */
+ function bill_page_head(string $title): void {
+     header('Content-Type: text/html; charset=utf-8'); header('Cache-Control: no-store');
+-    header("Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'");
++    header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'");
+     $t = htmlspecialchars($title, ENT_QUOTES);
+     echo <<<HTML
+ <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{$t}</title>
+@@ -851,6 +1102,58 @@
+     bill_page_foot(); exit;
+ }
+ 
++/* --- the QR reader library (jsqr.js next to this file, Apache-2.0) for the camera button --- */
++if (($_GET['js'] ?? '') === 'jsqr') {
++    $f = __DIR__ . '/jsqr.js';
++    if (!is_file($f)) { http_response_code(404); header('Content-Type: text/plain'); echo 'jsqr.js not installed'; exit; }
++    header('Content-Type: application/javascript; charset=utf-8'); header('Cache-Control: public, max-age=86400'); readfile($f); exit;
++}
++
++/* --- voucher bills: ?vb=<serial> (front QR: check) and ?vr=1#rawtx=... (back QR: check + redeem) --- */
++if (isset($_GET['vb']) || isset($_GET['vr'])) {
++    $r = null;
++    if (isset($_GET['vb'])) {
++        try { bill_rate_limit(); $row = vbill_row((string)$_GET['vb']); $r = $row ? vbill_check_row($row) : ['valid' => false, 'state' => 'unknown', 'msg' => 'No voucher bill with this serial was printed here.']; }
++        catch (Throwable $e) { $r = ['valid' => false, 'state' => 'error', 'msg' => $e->getMessage()]; }
++    }
++    bill_page_head('Voucher bill');
++    echo '<style>' . BILL_SCAN_CSS . '</style><h1>EVOTE <b>Voucher bill</b></h1><div class="res" id="vres">';
++    if ($r) {
++        echo '<div class="big">' . ($r['valid'] ? '✓ Genuine, not redeemed yet' : '✗ ' . htmlspecialchars(['redeemed' => 'Already redeemed', 'spent' => 'Not worth its amount any more', 'expired' => 'Expired', 'forged' => 'Not genuine', 'unknown' => 'Unknown bill'][$r['state']] ?? 'Not valid')) . '</div>';
++        if (isset($r['amount'])) echo '<div style="font-size:40px;font-weight:800;margin:6px 0">' . htmlspecialchars($r['amount']) . ' <span class="mut" style="font-size:20px">EVOTE</span></div>';
++        echo '<div>' . htmlspecialchars($r['msg']) . '</div>';
++        if (isset($r['serial'])) echo '<div class="tiny mut" style="margin-top:8px">Serial <span class="mono">' . htmlspecialchars($r['serial']) . '</span>' . (isset($r['expires']) ? ' · valid until ' . gmdate('Y-m-d H:i', (int)$r['expires']) . ' UTC' : '') . '</div>';
++        echo '<div class="tiny mut" style="margin-top:8px">This is the front (check only). To redeem, scan the big QR on the BACK.</div>';
++    } else echo '<div class="big" id="vbig">Reading the voucher…</div>';
++    echo '</div><div id="vact" style="margin-top:10px"></div>';
++    echo '<p class="tiny mut">A voucher bill is a signed transfer of the printer\'s own coins to this site, checked against the public ledger. It is worth its amount until it is redeemed, the printer spends those coins, or it expires.</p>';
++    echo '<p><a href="' . htmlspecialchars(strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?')) . '">Bills site →</a></p>';
++    echo '<script>' . BILL_SCAN_JS . '</script>';
++    if (!$r) echo <<<'JS'
++<script>
++(async () => {
++  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
++  const api = async (a, b) => { const r = await fetch('?b=' + a, {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body:JSON.stringify(b)}); const j = await r.json(); if (!j.ok) throw new Error(j.err || 'error'); return j; };
++  const v = location.hash; const box = document.getElementById('vres'), act = document.getElementById('vact');
++  if (!/#(rawtx|voucher)=/.test(v)) { document.getElementById('vbig').textContent = 'Scan the back of a voucher bill to open it here.'; return; }
++  try {
++    const r = await api('vcheck', {voucher: v});
++    box.className = 'res ' + (r.valid ? 'ok' : 'no');
++    box.innerHTML = '<div class="big">' + (r.valid ? '✓ Genuine, not redeemed yet' : '✗ ' + esc(r.state)) + '</div>' + (r.amount ? '<div style="font-size:40px;font-weight:800;margin:6px 0">' + esc(r.amount) + ' <span class="mut" style="font-size:20px">EVOTE</span></div>' : '')
++      + '<div>' + esc(r.msg) + '</div>' + (r.serial ? '<div class="tiny mut" style="margin-top:8px">Serial <span class="mono">' + esc(r.serial) + '</span></div>' : '');
++    if (r.valid) {
++      act.innerHTML = '<button class="btn pri" id="vRed" type="button">Redeem into my wallet on this site</button> <span id="vOut" class="tiny"></span><div class="tiny mut" style="margin-top:4px">Only redeem a bill that was given to you. Withdraw the value to your EVOTE address from the wallet on the bills site.</div>';
++      document.getElementById('vRed').onclick = async () => { const b = document.getElementById('vRed'); b.disabled = true;
++        try { const x = await api('vredeem', {voucher: v}); document.getElementById('vOut').innerHTML = '<b class="good">+' + esc(x.credited) + ' EVOTE in your wallet here (balance ' + esc(x.balance) + ').</b>'; }
++        catch (e) { document.getElementById('vOut').innerHTML = '<b class="bad">' + esc(e.message) + '</b>'; b.disabled = false; } };
++    }
++  } catch (e) { box.className = 'res no'; box.innerHTML = '<div class="big">' + esc(e.message) + '</div>'; }
++})();
++</script>
++JS;
++    bill_page_foot(); exit;
++}
++
+ /* --- public check page for cold wallet bills: ?wb=<serial> (the QR on their front) --- */
+ if (isset($_GET['wb'])) {
+     try { bill_rate_limit(); $r = bill_wcheck((string)$_GET['wb']); }
+@@ -859,9 +1162,23 @@
+     echo '<h1>EVOTE <b>Cold wallet bill</b></h1><div class="res ' . ($r['valid'] ? 'ok' : 'no') . '"><div class="big">' . ($r['valid'] ? '✓ Coins are on this bill' : ($r['state'] === 'offline' ? '… Ledger not reachable' : '✗ Not spendable')) . '</div>';
+     if (isset($r['holds'])) echo '<div style="font-size:40px;font-weight:800;margin:6px 0">' . htmlspecialchars($r['holds']) . ' <span class="mut" style="font-size:20px">EVOTE</span></div>';
+     echo '<div>' . htmlspecialchars($r['msg']) . '</div>';
++    if (isset($r['note'])) echo '<div style="margin-top:8px"><b>' . htmlspecialchars($r['note']) . '</b></div>';
+     if (isset($r['serial'])) echo '<div class="tiny mut" style="margin-top:8px">Serial <span class="mono">' . htmlspecialchars($r['serial']) . '</span> · printed for ' . htmlspecialchars($r['amount']) . ' EVOTE on ' . gmdate('Y-m-d', (int)$r['issued'])
+         . '<br>Address <span class="mono">' . htmlspecialchars(substr($r['addr'], 0, 40)) . '…</span></div>';
+     echo '</div><p class="tiny mut">A cold wallet bill holds real EVOTE at its own address - this page reads the public ledger. The key is on the back, locked with a code under the cover: whoever has both can move the coins. If the cover was opened, ask the giver to sweep it in front of you.</p>';
++    if (!empty($r['valid']) && (($r['codemode'] ?? '') !== 'mature' || isset($r['code']))) {
++        echo '<style>' . BILL_SCAN_CSS . '</style><div class="card" style="margin-top:12px"><h2>Take the coins into my wallet here</h2>'
++           . '<div class="tiny mut">Scan the big QR on the BACK of the bill' . (isset($r['code']) ? '; the code from this page is filled in for you' : ($r['codemode'] === 'open' ? ' (its code is in the QR)' : ' and type the code from under the cover')) . '.</div>'
++           . '<div style="margin-top:8px"><button class="btn" id="wbScan" type="button">📷 Scan the back</button></div>'
++           . '<textarea id="wbW" rows="2" style="width:100%;margin-top:8px" class="mono" placeholder=\'{"format":"evote-wallet",...}\'></textarea>'
++           . '<div class="row" style="margin-top:6px"><div><input id="wbC" class="mono" maxlength="14" placeholder="code" value="' . htmlspecialchars((string)($r['code'] ?? '')) . '"></div>'
++           . '<div style="flex:0 0 auto"><button class="btn pri" id="wbGo" type="button">Sweep into my wallet</button></div></div><div id="wbOut" class="tiny" style="margin-top:6px"></div></div>'
++           . '<script>' . BILL_SCAN_JS . '</script><script>'
++           . 'const $w=id=>document.getElementById(id);$w("wbScan").onclick=()=>billScan(t=>{$w("wbW").value=t;try{const j=JSON.parse(t);if(j.code&&!$w("wbC").value)$w("wbC").value=j.code;}catch(e){}});'
++           . '$w("wbGo").onclick=async()=>{$w("wbGo").disabled=true;try{const r=await fetch("?b=wsweep",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify({wallet:$w("wbW").value,code:$w("wbC").value})});'
++           . 'const j=await r.json();if(!j.ok)throw new Error(j.err||"error");$w("wbOut").innerHTML="<b class=good>+"+j.credited+" EVOTE in your wallet on the bills site (balance "+j.balance+").</b>";}'
++           . 'catch(e){$w("wbOut").innerHTML="<b class=bad>"+e.message+"</b>";$w("wbGo").disabled=false;}};</script>';
++    }
+     echo '<p><a href="' . htmlspecialchars(strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?')) . '">Bills site →</a></p>';
+     bill_page_foot(); exit;
+ }
+@@ -945,6 +1262,7 @@
+ /* --- main page: print bills --- */
+ $player = eg_player(true);
+ bill_page_head(EG_TITLE);
++$scanCss = BILL_SCAN_CSS; $scanJs = BILL_SCAN_JS;
+ $layoutOpts = ''; foreach (BILL_LAYOUTS as $k => $l) $layoutOpts .= '<option value="' . $k . '">' . htmlspecialchars($l['label']) . '</option>';
+ echo <<<HTML
+ <div class="top"><div><h1>EVOTE <b>Bills</b></h1><p class="sub">Print paper EVOTE bills. Each one is signed by this site and can be checked with any phone camera.</p></div>
+@@ -953,6 +1271,8 @@
+ <div class="grid">
+  <div class="card"><h2>Print bills</h2>
+   <label>Kind</label><select id="kind"><option value="site">Site bill - checked against this site (any value, valid-until, faucet)</option><option value="wallet">Cold wallet bill - real coins on the bill, works without this site (whole EVOTE)</option></select>
++  <div id="codeRow" style="display:none"><label>Code on the back</label><select id="cmode"><option value="hidden">Hidden code - cover it (sticker or fold)</option><option value="open">No code to hide - printed openly, works like cash</option><option value="mature">Matures on a date - the code shows on the check page from then</option></select>
++   <div id="matRow" style="display:none"><label>Matures in (days)</label><input id="mdays" type="number" min="1" value="30"></div></div>
+   <div class="row"><div><label>Bill value (weight)</label><select id="den"></select></div><div style="flex:0 0 120px"><label>How many</label><input id="cnt" type="number" min="1" value="4"></div></div>
+   <label>Page layout</label><select id="lay">{$layoutOpts}</select>
+   <label>Valid for</label><select id="days"><option value="0">no end date</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></select>
+@@ -963,23 +1283,35 @@
+   <div class="tiny mut" style="margin-top:10px">The value of each bill is taken from your wallet balance and locked when it is printed. Print the PDF double-sided (flip on the long edge) and cut along the grey lines. A bill can be redeemed once: keep it safe like cash.</div>
+  </div>
+  <div class="card"><h2>Check a bill</h2>
+-  <div class="tiny mut">Scan the bill's QR with your phone camera, or paste the link / type the serial printed on it.</div>
++  <div class="tiny mut">Scan any bill here (site, cold wallet or voucher bill, front or back), or paste the link / type the serial printed on it.</div>
++  <div style="margin-top:8px"><button class="btn" id="scanBtn" type="button">📷 Scan a bill</button></div>
+   <div class="row" style="margin-top:8px"><div><input id="chk" placeholder="XXXX-XXXX-XXXX-XXXX or link"></div><div style="flex:0 0 auto"><button class="btn" id="chkBtn" type="button">Check</button></div></div>
+   <div id="chkOut"></div>
+  </div>
+ </div>
+ <div class="card"><h2>Sweep a cold wallet bill</h2>
+   <div class="tiny mut">Scan the big code on the BACK of a cold wallet bill (your phone shows it as text - copy it here) and type the 10-character code from under the cover. Its coins move into your wallet here. Offline instead: the EVOTE Lite Wallet's QR codes tab reads it the same way.</div>
++  <div style="margin-top:8px"><button class="btn" id="swScan" type="button">📷 Scan the back</button></div>
+   <textarea id="swW" rows="3" style="width:100%;margin-top:8px" class="mono" placeholder='{"format":"evote-wallet",...}'></textarea>
+   <div class="row" style="margin-top:6px"><div><input id="swC" class="mono" placeholder="code under the cover" maxlength="14"></div><div style="flex:0 0 auto"><button class="btn pri" id="swBtn" type="button">Sweep into my wallet</button></div></div>
+   <div id="swOut" class="tiny" style="margin-top:8px"></div></div>
++<div class="card" id="vCard"><h2>Voucher bills (from your own EVOTE wallet)</h2>
++  <div class="tiny mut">A voucher bill is a signed transfer of your OWN coins, printed as a QR - nothing is deposited here. In the EVOTE wallet make an offline voucher (up to <span id="vMax">3</span> coins at your classic address) out to this site's address, then paste it here and print. Whoever redeems the bill gets the value here; until then you could still spend those coins, so the bill shows a check page. Valid up to 30 days (ledger rule for signed transfers).</div>
++  <div class="tiny" style="margin-top:6px">This site's address: <span class="mono" id="vAddr" style="word-break:break-all">…</span> <button class="btn" id="vCopy" type="button" style="padding:2px 8px">Copy</button></div>
++  <div style="margin-top:8px"><button class="btn" id="vScan" type="button">📷 Scan a voucher</button></div>
++  <textarea id="vIn" rows="3" style="width:100%;margin-top:8px" class="mono" placeholder='{"format":"evote-voucher",...}  or  index.php#rawtx=...  or  SIGNED_TRANSFER|1|...'></textarea>
++  <div style="margin-top:8px"><button class="btn" id="vChk" type="button">Check</button> <button class="btn pri" id="vPrint" type="button">Print as a voucher bill</button> <button class="btn" id="vRed" type="button">Redeem into my wallet</button></div>
++  <div id="vOut" class="tiny" style="margin-top:8px"></div></div>
+ <div class="card"><h2>Check or redeem many bills</h2>
+   <div class="tiny mut">Paste or scan bill codes, one per line (up to 100). Check shows each bill's state and the total; Redeem puts the value of the genuine, unspent ones into your wallet here.</div>
+   <textarea id="many" rows="4" style="width:100%;margin-top:8px" class="mono" placeholder="https://.../?bill=EVB1....&#10;EVB1...."></textarea>
+   <div style="margin-top:8px"><button class="btn" id="manyChk" type="button">Check all</button> <button class="btn pri" id="manyRed" type="button">Redeem the genuine ones</button></div>
+   <div id="manyOut" class="tiny" style="margin-top:8px"></div></div>
+ <div class="card"><h2>My print jobs</h2><table><thead><tr><th>#</th><th>Value</th><th>Bills</th><th>Unspent / redeemed / void / expired</th><th>Valid until</th><th>When</th><th></th></tr></thead><tbody id="jobs"></tbody></table>
++<div class="tiny mut" style="margin-top:8px">This site's bill key (paste it into the EVOTE node > Wallet > Paper bills to check site bills offline): <span class="mono" id="billPk" style="word-break:break-all">…</span></div>
+ <div class="tiny mut" style="margin-top:8px">Download links work from this browser (your wallet key). Keep your recovery key from the wallet drawer to reach them elsewhere.</div></div>
++<style>{$scanCss}</style>
++<script>{$scanJs}</script>
+ <script>
+ const $ = id => document.getElementById(id); let INFO = null;
+ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+@@ -990,6 +1322,7 @@
+   const total = Math.round(n*(d+f)*1000)/1000; $('cost').innerHTML = n + ' × ' + esc($('den').value) + ' weight' + (f ? ' + ' + esc(INFO.fee) + ' printing fee each' : '') + ' = <b>' + total + ' weight</b> from your balance (' + esc(INFO.balance) + ')'; }
+ async function load() {
+   INFO = await api('info'); $('bal').textContent = INFO.balance;
++  $('vAddr').textContent = INFO.site_addr || '(site wallet not set up yet)'; $('vMax').textContent = INFO.vmax; $('billPk').textContent = INFO.bill_pk || '';
+   const keep = $('den').value; $('den').innerHTML = INFO.denoms.map(d => '<option>' + esc(d) + '</option>').join(''); if (keep && INFO.denoms.includes(keep)) $('den').value = keep;
+   $('cnt').max = INFO.max; $('notReady').classList.toggle('hidden', INFO.ready); $('printBtn').disabled = !INFO.ready || INFO.paused;
+   if (INFO.paused) $('cost').innerHTML = '<span class="bad">Printing is paused by the admin.</span>'; else costText();
+@@ -1001,12 +1334,13 @@
+ $('kind').onchange = () => { const c = $('kind').value === 'wallet';
+   [...$('den').options].forEach(o => o.hidden = c && parseFloat(o.value) % 1 !== 0);
+   if (c && parseFloat($('den').value) % 1 !== 0) { const ok = [...$('den').options].find(o => parseFloat(o.value) % 1 === 0); if (ok) $('den').value = ok.value; }
+-  $('lay').disabled = c; $('days').disabled = c; $('fauNote').style.display = c ? 'none' : ''; $('coldNote').style.display = c ? '' : 'none'; costText(); };
++  $('lay').disabled = c; $('days').disabled = c; $('fauNote').style.display = c ? 'none' : ''; $('coldNote').style.display = c ? '' : 'none'; $('codeRow').style.display = c ? '' : 'none'; costText(); };
++$('cmode').onchange = () => { $('matRow').style.display = $('cmode').value === 'mature' ? '' : 'none'; };
+ $('swBtn').onclick = async () => { try { const r = await api('wsweep', {wallet:$('swW').value, code:$('swC').value}); $('bal').textContent = r.balance;
+   $('swOut').innerHTML = '<b class="good">+' + esc(r.credited) + ' weight moved into your wallet here.</b>'; $('swW').value = ''; $('swC').value = ''; load(); }
+   catch (e) { $('swOut').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } };
+ $('printBtn').onclick = async () => { $('printBtn').disabled = true;
+-  if ($('kind').value === 'wallet') { try { const r = await api('print', {kind:'wallet', denom:$('den').value, count:parseInt($('cnt').value,10)});
++  if ($('kind').value === 'wallet') { try { const r = await api('print', {kind:'wallet', denom:$('den').value, count:parseInt($('cnt').value,10), codemode:$('cmode').value, mature_days:parseInt($('mdays').value,10)});
+       const bin = atob(r.pdf), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+       const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([u8], {type:'application/pdf'})); a.download = 'evote-cold-bills-' + r.batch + '.pdf'; a.click();
+       EG.toast(r.count + ' cold wallet bill(s) funded for ' + r.cost + ' weight' + (r.failed ? ' (' + r.failed + ' could not be funded and were refunded: ' + r.err + ')' : '') + '. SAVE THE PDF - it is the only copy of the keys.', 'ok'); await load(); }
+@@ -1029,6 +1363,30 @@
+       r.results.map(x => '<span class="mono">' + esc(x.serial || '?') + '</span> <span class="' + (x.ok ? 'good' : 'bad') + '">' + esc(x.msg) + '</span>').join('<br>'); load(); }
+   catch (e) { $('manyOut').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } };
+ $('walletBtn').onclick = () => window.EGPanel && EGPanel.open();
++const showRes = (r, title) => '<div class="res ' + (r.valid ? 'ok' : 'no') + '"><div class="big">' + (r.valid ? '✓ ' : '✗ ') + esc(title) + (r.amount ? ' - ' + esc(r.holds || r.amount) + ' EVOTE' : '') + '</div><div>' + esc(r.msg) + '</div>' + (r.note ? '<div><b>' + esc(r.note) + '</b></div>' : '') + (r.serial ? '<div class="tiny mut">Serial <span class="mono">' + esc(r.serial) + '</span></div>' : '') + '</div>';
++async function handleScan(t) {            // any bill, front or back -> the right check / form
++  try {
++    if (/"format"\s*:\s*"evote-wallet"/.test(t)) { $('swW').value = t; try { const j = JSON.parse(t); if (j.code) $('swC').value = j.code; } catch (e) {} $('swW').scrollIntoView({behavior:'smooth', block:'center'}); EG.toast('Back of a cold wallet bill: ' + ($('swC').value ? 'its code is filled in - press Sweep.' : 'type the code, then Sweep.'), 'ok'); return; }
++    if (/#(rawtx|voucher)=|"evote-voucher"|^SIGNED_TRANSFER\|/.test(t)) { $('vIn').value = t; $('vCard').scrollIntoView({behavior:'smooth', block:'center'}); $('vChk').click(); return; }
++    let m = t.match(/[?&]wb=([0-9A-Za-z-]+)/); if (m) { const r = await api('wcheck', {serial:m[1]}); $('chkOut').innerHTML = showRes(r, 'Cold wallet bill'); return; }
++    m = t.match(/[?&]vb=([0-9A-Za-z-]+)/); if (m) { const r = await api('vcheck', {serial:m[1]}); $('chkOut').innerHTML = showRes(r, 'Voucher bill') + '<div class="tiny mut">That was the front. To redeem it, scan the big QR on the back.</div>'; return; }
++    $('chk').value = t; $('chkBtn').click();
++  } catch (e) { $('chkOut').innerHTML = '<div class="res no">' + esc(e.message) + '</div>'; }
++}
++$('scanBtn').onclick = () => billScan(handleScan);
++$('swScan').onclick = () => billScan(t => { $('swW').value = t; try { const j = JSON.parse(t); if (j.code) $('swC').value = j.code; } catch (e) {} });
++$('vScan').onclick = () => billScan(t => { $('vIn').value = t; $('vChk').click(); });
++$('vCopy').onclick = () => { navigator.clipboard && navigator.clipboard.writeText($('vAddr').textContent); EG.toast('Address copied', 'ok'); };
++$('vChk').onclick = async () => { try { const r = await api('vcheck', {voucher:$('vIn').value}); $('vOut').innerHTML = showRes(r, 'Voucher'); } catch (e) { $('vOut').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } };
++$('vPrint').onclick = async () => { $('vPrint').disabled = true;
++  try { const r = await api('vprint', {voucher:$('vIn').value});
++    const bin = atob(r.pdf), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
++    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([u8], {type:'application/pdf'})); a.download = 'evote-voucher-bill-' + r.serial + '.pdf'; a.click();
++    $('vOut').innerHTML = '<b class="good">Voucher bill ' + esc(r.serial) + ' for ' + esc(r.amount) + ' EVOTE - PDF downloading (front + back, print double-sided).</b>'; }
++  catch (e) { $('vOut').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } $('vPrint').disabled = false; };
++$('vRed').onclick = async () => { if (!confirm('Redeem this voucher into this wallet? Only redeem bills that were given to you.')) return;
++  try { const r = await api('vredeem', {voucher:$('vIn').value}); $('bal').textContent = r.balance; $('vOut').innerHTML = '<b class="good">+' + esc(r.credited) + ' EVOTE moved into your wallet here.</b>'; $('vIn').value = ''; load(); }
++  catch (e) { $('vOut').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } };
+ document.addEventListener('eg-changed', load);
+ load().catch(e => EG.toast(e.message, 'bad'));
+ </script>

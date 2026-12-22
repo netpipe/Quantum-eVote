@@ -21,6 +21,10 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <QImage>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include "qr/qrdecode.h"
 #include <stdexcept>
 
 using namespace evote;
@@ -132,7 +136,106 @@ QWidget *NodeWindow::buildWalletTab() {
     auto *send = new QPushButton("Sign && send ticked coins");
     connect(send, &QPushButton::clicked, this, [this] { sendTicked(toEdit->text().trimmed(), hoursSpin->value()); });
     sf->addWidget(new QLabel("To")); sf->addWidget(toEdit, 1); sf->addWidget(new QLabel("expires in")); sf->addWidget(hoursSpin); sf->addWidget(send); v->addLayout(sf);
+
+    // paper bills: read a bill (photo of its QR, or the text), check it against this node's ledger copy, take a cold bill's coins
+    auto *bg = new QGroupBox("Paper bills - checked with this node's ledger copy (works when the website is down)"); auto *bv = new QVBoxLayout(bg);
+    auto *br = new QHBoxLayout; auto *img = new QPushButton("Read a bill QR (photo / scan)..."), *paste = new QPushButton("Paste bill text...");
+    connect(img, &QPushButton::clicked, this, [this] {
+        const QString f = QFileDialog::getOpenFileName(this, "Photo or scan of a bill QR", QString(), "Images (*.png *.jpg *.jpeg *.bmp *.gif)"); if (!f.isEmpty()) readBillImage(f); });
+    connect(paste, &QPushButton::clicked, this, [this] {
+        bool ok = false; const QString t = QInputDialog::getMultiLineText(this, "Paste a bill", "The text of the bill's QR (cold wallet back, voucher link or site bill link):", QString(), &ok);
+        if (ok) readBill(t); });
+    br->addWidget(img); br->addWidget(paste); br->addStretch(); bv->addLayout(br);
+    billInfo = new QLabel("Cold wallet bills: read the BACK, type its code, sweep the coins into your open wallet. Voucher bills: read the BACK to check them. Site bills: checked with the bills site's key below.");
+    billInfo->setWordWrap(true); bv->addWidget(billInfo);
+    auto *cr = new QHBoxLayout; billCode = new QLineEdit; billCode->setPlaceholderText("code of the cold wallet bill (10 letters / digits)");
+    billGo = new QPushButton("Sweep into my wallet"); billGo->setEnabled(false);
+    connect(billGo, &QPushButton::clicked, this, [this] { if (billKind == "cold") sweepBill(billCode->text()); else if (billKind == "voucher") submitVoucher(); });
+    cr->addWidget(billCode, 1); cr->addWidget(billGo); bv->addLayout(cr);
+    auto *kr = new QHBoxLayout; billKeyEdit = new QLineEdit(node->ledger().meta("bills_key"));
+    billKeyEdit->setPlaceholderText("bills site key (64 hex characters, shown on the bills site) - to check site bills offline");
+    connect(billKeyEdit, &QLineEdit::editingFinished, this, [this] { node->ledger().setMeta("bills_key", billKeyEdit->text().trimmed().toLower()); });
+    kr->addWidget(new QLabel("Bills site key")); kr->addWidget(billKeyEdit, 1); bv->addLayout(kr);
+    v->addWidget(bg);
     return w;
+}
+bool NodeWindow::readBillImage(const QString &path) {
+    QByteArray data; const QImage im(path);
+    if (im.isNull() || !qrdec::decodeImage(im, data)) { billKind.clear(); billGo->setEnabled(false); billInfo->setText("No QR code could be read from that picture - try a sharper, closer photo."); return false; }
+    return readBill(QString::fromUtf8(data));
+}
+bool NodeWindow::readBill(const QString &textIn) {
+    const QString t = textIn.trimmed(); billKind.clear(); billGo->setEnabled(false); billGo->setText("Sweep into my wallet"); billGo->setProperty("bill", t);
+    const QJsonObject j = t.startsWith('{') ? QJsonDocument::fromJson(t.toUtf8()).object() : QJsonObject();
+    if (j.value("format") == "evote-wallet") {                       // the back of a cold wallet bill: a wallet file locked with its code
+        const QString addr = j.value("pub").toString(); qint64 wsum = 0; int n = 0;
+        for (const evote::Token &k : node->ledger().coinsOf(addr)) { wsum += k.amount; n++; }
+        billKind = "cold"; if (j.value("code").isString()) billCode->setText(j.value("code").toString());
+        billInfo->setText(wsum > 0 ? QString("Cold wallet bill: %1 EVOTE in %2 coin(s) at its own address on this node's ledger copy. Type its code and press Sweep: the coins move to your open wallet.").arg(wsum).arg(n)
+                                   : QString("Cold wallet bill: EMPTY on this node's ledger copy (its coins were moved) - it has no value."));
+        billGo->setEnabled(wsum > 0); return true;
+    }
+    if (t.contains("?wb=") || t.contains("?vb=")) {
+        billKind = "front"; billInfo->setText("That is the FRONT of a " + QString(t.contains("?wb=") ? "cold wallet" : "voucher") + " bill (a link to the bills site). To check it here, read the big QR on the BACK."); return true;
+    }
+    const QRegularExpressionMatch m = QRegularExpression("EVB1\\.([0-9A-Z]{16})\\.(\\d{1,12})\\.(\\d{9,11})\\.([A-Za-z0-9_-]{86})").match(t);
+    if (m.hasMatch()) {                                                // a site bill: signed by the bills site; whether it was redeemed only that site knows
+        billKind = "site"; const QString key = billKeyEdit->text().trimmed();
+        const QString amount = QString::number(m.captured(2).toLongLong() / 1000.0, 'f', 3).remove(QRegularExpression("\\.?0+$"));
+        if (!QRegularExpression("^[0-9a-fA-F]{64}$").match(key).hasMatch()) { billInfo->setText("Site bill for " + amount + " EVOTE. To check its signature offline, paste the bills site's key below (shown on the bills site)."); return true; }
+        const QByteArray sig = QByteArray::fromBase64(m.captured(4).toLatin1(), QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        const bool ok = evote::verify(QByteArray::fromHex(key.toLatin1()), ("EVB1|" + m.captured(1) + "|" + m.captured(2) + "|" + m.captured(3)).toUtf8(), sig);
+        billInfo->setText(ok ? "Site bill for " + amount + " EVOTE: GENUINE (signed by the bills site). Whether it was already redeemed only the bills site knows - check it there when it is back."
+                             : "Site bill for " + amount + " EVOTE: the signature does NOT match the bills site key - not genuine (or a different bills site).");
+        return true;
+    }
+    QStringList all, spends; QString err;
+    if (evote::readTransactions(t, all, spends, err) && !spends.isEmpty()) {   // a voucher (bill): signed transfers, checked against this ledger copy
+        qint64 total = 0; QString to; QStringList problems; int good = 0;
+        for (const QString &l : spends) {
+            evote::Line v;
+            if (!evote::parseLine(l, v) || !v.sigOk || v.type != "SIGNED_TRANSFER" || v.p.size() < 9) { problems << "a line is not a valid signed transfer"; continue; }
+            to = v.p[6]; const qint64 amt = v.p[7].toLongLong(), exp = v.p[8].toLongLong();
+            const evote::Token k = node->ledger().tokens().value(v.p[5]);
+            if (node->ledger().has(v.hash)) problems << "already on the ledger (redeemed)";
+            else if (k.hash.isEmpty()) problems << "a coin this node does not know (not synced yet?)";
+            else if (k.spent || k.owner != v.pub) problems << "the signer no longer owns a coin (spent elsewhere)";
+            else if (k.amount != amt) problems << "an amount does not match the coin";
+            else if (node->ledger().now() > exp) problems << "expired";
+            else { good++; total += amt; }
+        }
+        billKind = "voucher";
+        if (!problems.isEmpty()) { problems.removeDuplicates(); billInfo->setText("Voucher: NOT worth its amount - " + problems.join("; ") + "."); return true; }
+        const bool mine = wallet.valid() && to == wallet.id;
+        billInfo->setText(QString("Voucher: %1 coin(s) = %2 EVOTE to %3 - genuine and unspent on this node's ledger copy. ").arg(good).arg(total).arg(shortAddr(to))
+                          + (mine ? "It is made out to your open wallet: press Submit to receive it."
+                                  : "It is made out to that address (a bills site?): redeem it there. Submitting it here would move the coins to that address without crediting anyone."));
+        if (mine) { billGo->setText("Submit (receive it)"); billGo->setEnabled(true); }
+        return true;
+    }
+    billInfo->setText("Not an EVOTE bill or voucher."); return false;
+}
+int NodeWindow::sweepBill(const QString &codeIn) {
+    const QJsonObject j = QJsonDocument::fromJson(billGo->property("bill").toString().toUtf8()).object();
+    if (!wallet.valid()) { billInfo->setText("Open your own wallet first (above): that is where the bill's coins go."); return 0; }
+    QString code = codeIn.trimmed().toUpper(); code.remove(' '); code.remove('-');
+    evote::WalletInfo wi;
+    try { wi = evote::walletDecrypt(j, code); } catch (const std::exception &) { billInfo->setText("Wrong code for this bill (the 10 letters / digits from the back)."); return 0; }
+    int ok = 0; qint64 moved = 0; QStringList errs;
+    for (const evote::Token &k : node->ledger().coinsOf(wi.key.id)) {
+        const evote::NodeLedger::Result r = node->submit(evote::makeTransfer(wi.key, k.hash, wallet.id, k.amount, 24));
+        if (r.ok) { ok++; moved += k.amount; } else errs << r.err;
+    }
+    billInfo->setText(ok ? QString("Swept %1 EVOTE (%2 coin(s)) into your wallet %3. Nodes pass it on; the website takes it when it is back.").arg(moved).arg(ok).arg(shortAddr(wallet.id))
+                         : "Nothing swept" + (errs.isEmpty() ? QString(": the bill is empty.") : ": " + errs.join(", ")));
+    billGo->setEnabled(false); refresh(); return ok;
+}
+int NodeWindow::submitVoucher() {
+    QStringList all, spends; QString err; int ok = 0; QStringList errs;
+    if (!evote::readTransactions(billGo->property("bill").toString(), all, spends, err)) return 0;
+    for (const QString &l : spends) { const evote::NodeLedger::Result r = node->submit(l); if (r.ok) ok++; else errs << r.err; }
+    billInfo->setText(QString("Submitted %1 of %2 line(s)%3").arg(ok).arg(spends.size()).arg(errs.isEmpty() ? "." : " - refused: " + errs.join(", ")));
+    billGo->setEnabled(false); refresh(); return ok;
 }
 bool NodeWindow::openWalletJson(const QByteArray &json, const QString &pass) {
     try {
