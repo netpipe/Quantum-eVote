@@ -33,6 +33,12 @@ const ADMIN_LOCK_SEC  = 900;                  // ... before that IP is locked ou
 const MAX_EXPIRY_SEC    = 30 * 86400;         // a transfer/voucher can live at most 30 days
 const CHECKPOINT_EVERY  = 1000;               // a signed state snapshot every N ledger lines (browsers start from it)
 const CHECKPOINTS_KEEP  = 3;                  // older snapshots are deleted; the full ledger always stays in `lines`
+/* FOLLOWER MODE (see FOLLOW-MODE.txt): this site keeps its own checked copy of a main EVOTE site's ledger.
+   Put the main site's address here, e.g. 'https://evote.example.org/index.php'. '' = this is a main site
+   (the follow address can also be given on the install screen instead). */
+const FOLLOW_URL    = '';
+const FOLLOW_EVERY  = 15;                     // seconds between pulls from the main site (visitors trigger them; cron: php index.php follow)
+const FOLLOW_BUDGET = 4;                      // seconds one visitor-triggered pull may take (a cron run gets 50)
 
 
 /* ---------------------------------------------------------------- storage */
@@ -569,7 +575,7 @@ function ingest_one_tx(string $line): array {
     $db = db();
     $q = $db->prepare('SELECT 1 FROM lines WHERE hash=?'); $q->execute([$v['hash']]);
     if ($q->fetchColumn()) return ['ok' => false, 'err' => 'duplicate', 'dup' => true];
-    if ($v['ts'] > time() + 3600) return ['ok' => false, 'err' => 'timestamp in future'];
+    if ($v['ts'] > ev_now() + 3600) return ['ok' => false, 'err' => 'timestamp in future'];
     $p = $v['p']; $tok = null;
     try {
         $db->prepare('INSERT INTO nonces(pub,nonce,ts) VALUES(?,?,?)')->execute([$v['pub'], $v['nonce'], $v['ts']]);
@@ -577,7 +583,7 @@ function ingest_one_tx(string $line): array {
 
     if ($v['type'] === 'SIGNED_ISSUE') {
         if (count($p) !== 8) return ['ok' => false, 'err' => 'issue fields'];
-        if (!is_issuer($v['pub'])) return ['ok' => false, 'err' => 'not an issuer'];
+        if (!is_issuer($v['pub']) && !ev_trusted()) return ['ok' => false, 'err' => 'not an issuer'];
         if (!ctype_digit($p[7])) return ['ok' => false, 'err' => 'issue values'];
         [$tok, $owner, $amt] = [$p[5], $p[6], (int)$p[7]];
         if (!preg_match('/^[0-9a-f]{64}$/', $tok) || !is_address($owner) || $amt < 1 || $amt > MAX_COIN_WEIGHT)
@@ -589,8 +595,8 @@ function ingest_one_tx(string $line): array {
         $cand = base64_decode($p[5], true); $tok = $p[6];
         if ($cand === false || trim($cand) === '' || strlen($cand) > 200) return ['ok' => false, 'err' => 'candidate'];
         $b = ballot();
-        if ($b['closed']) return ['ok' => false, 'err' => 'ballot closed'];
-        if (!in_array($cand, $b['options'], true)) return ['ok' => false, 'err' => 'not a ballot option'];
+        if ($b['closed'] && !ev_trusted()) return ['ok' => false, 'err' => 'ballot closed'];
+        if (!ev_trusted() && !in_array($cand, $b['options'], true)) return ['ok' => false, 'err' => 'not a ballot option'];
         $t = token_row($tok);
         if (!$t) return ['ok' => false, 'err' => 'orphan', 'orphan' => true];
         if ($t['owner_pub'] !== $v['pub']) return ['ok' => false, 'err' => 'not owner'];
@@ -606,7 +612,7 @@ function ingest_one_tx(string $line): array {
         [$tok, $rcv, $amt, $exp] = [$p[5], $p[6], (int)$p[7], (int)$p[8]];
         if (!is_address($rcv) || $amt < 1) return ['ok' => false, 'err' => 'transfer values'];
         if ($exp < $v['ts'] || $exp - $v['ts'] > MAX_EXPIRY_SEC) return ['ok' => false, 'err' => 'bad expiry'];
-        if (time() > $exp) return ['ok' => false, 'err' => 'expired'];
+        if (ev_now() > $exp) return ['ok' => false, 'err' => 'expired'];
         $t = token_row($tok);
         if (!$t) return ['ok' => false, 'err' => 'orphan', 'orphan' => true];
         if ($t['owner_pub'] !== $v['pub']) return ['ok' => false, 'err' => 'not owner'];
@@ -618,8 +624,9 @@ function ingest_one_tx(string $line): array {
     } else {
         return ['ok' => false, 'err' => 'unknown type'];
     }
-    $db->prepare('INSERT INTO lines(hash,type,pub,ts,nonce,token_hash,line,recv) VALUES(?,?,?,?,?,?,?,?)')
-       ->execute([$v['hash'], $v['type'], $v['pub'], $v['ts'], $v['nonce'], $tok, $v['line'], time()]);
+    // a follower keeps the main site's line numbers (checkpoints and wallets count by them)
+    $db->prepare('INSERT INTO lines(id,hash,type,pub,ts,nonce,token_hash,line,recv) VALUES(?,?,?,?,?,?,?,?,?)')
+       ->execute([$GLOBALS['EV_FORCE_ID'] ?? null, $v['hash'], $v['type'], $v['pub'], $v['ts'], $v['nonce'], $tok, $v['line'], ev_now()]);
     return ['ok' => true, 'hash' => $v['hash']];
 }
 
@@ -672,7 +679,7 @@ function chain_head_to(int $upto): array {
 function checkpoint_message(array $c): string {
     return implode('|', ['EVOTE-CHECKPOINT', '1', $c['line_id'], $c['count'], $c['head'], $c['state_hash'], $c['created']]);
 }
-function make_checkpoint(): ?array {
+function checkpoint_build(): ?array {      // the state at the newest line, unsigned (the main site signs it, a follower compares it)
     $db = db();
     $db->beginTransaction();                  // one consistent read of lines + tokens + votes
     try {
@@ -697,7 +704,13 @@ function make_checkpoint(): ?array {
         $db->commit();
     } catch (Throwable $e) { if ($db->inTransaction()) $db->rollBack(); throw $e; }
     $data = json_encode(['v' => 1, 'line_id' => $upto, 'owners' => array_keys($owners), 'tokens' => $tokens, 'votes' => $votes], JSON_UNESCAPED_SLASHES);
-    $c = ['line_id' => $upto, 'count' => $count, 'head' => $head, 'state_hash' => hash('sha256', $data), 'created' => time()];
+    return ['line_id' => $upto, 'count' => $count, 'head' => $head, 'state_hash' => hash('sha256', $data), 'data' => $data, 'cid' => $cid];
+}
+function make_checkpoint(): ?array {
+    if (is_follower()) return null;           // a follower never signs: it serves the main site's checkpoints it has matched
+    $b = checkpoint_build(); if (!$b) return null;
+    $db = db(); $data = $b['data']; $cid = $b['cid']; $head = $b['head'];
+    $c = ['line_id' => $b['line_id'], 'count' => $b['count'], 'head' => $head, 'state_hash' => $b['state_hash'], 'created' => time()];
     $c['sig'] = base64_encode(sodium_crypto_sign_detached(checkpoint_message($c), server_sk_raw()));
     $db->prepare('INSERT OR REPLACE INTO checkpoints(line_id,count,head,state_hash,created,sig,data) VALUES(?,?,?,?,?,?,?)')
        ->execute([$c['line_id'], $c['count'], $c['head'], $c['state_hash'], $c['created'], $c['sig'], gzcompress($data, 6)]);
@@ -706,6 +719,7 @@ function make_checkpoint(): ?array {
     return $c;
 }
 function maybe_checkpoint(): void {
+    if (is_follower()) return;
     try {
         $last = (int)db()->query('SELECT COALESCE(MAX(line_id),0) FROM checkpoints')->fetchColumn();
         $max = (int)db()->query('SELECT COALESCE(MAX(id),0) FROM lines')->fetchColumn();
@@ -763,10 +777,10 @@ function balance_of(string $pub): array {
     return ['address' => $pub, 'coins' => $coins, 'count' => count($coins), 'weight' => array_sum(array_column($coins, 'amount'))];
 }
 function pull_lines(int $since, int $limit = 400): array {
-    $q = db()->prepare('SELECT id,line FROM lines WHERE id>? ORDER BY id ASC LIMIT ?');
+    $q = db()->prepare('SELECT id,line,recv FROM lines WHERE id>? ORDER BY id ASC LIMIT ?');
     $q->bindValue(1, $since, PDO::PARAM_INT); $q->bindValue(2, $limit, PDO::PARAM_INT); $q->execute();
     $out = []; $last = $since;
-    foreach ($q as $r) { $out[] = ['id' => (int)$r['id'], 'line' => $r['line']]; $last = (int)$r['id']; }
+    foreach ($q as $r) { $out[] = ['id' => (int)$r['id'], 'line' => $r['line'], 'recv' => (int)$r['recv']]; $last = (int)$r['id']; }
     return ['lines' => $out, 'last' => $last, 'total' => (int)db()->query('SELECT COUNT(*) FROM lines')->fetchColumn()];
 }
 function counts(): array {
@@ -874,10 +888,197 @@ if (PHP_SAPI === 'cli') {
         if ($cmd === 'id') { echo server_pub() ?: "(not installed)\n"; }
         elseif ($cmd === 'checkpoint') { $c = make_checkpoint(); echo $c ? "checkpoint at line {$c['line_id']} ({$c['count']} lines)\n" : "nothing to checkpoint\n"; }
         elseif ($cmd === 'export') { $s = 0; for (;;) { $r = pull_lines($s, 500); foreach ($r['lines'] as $l) echo $l['line'], "\n"; $s = $r['last']; if (count($r['lines']) < 500) break; } }
+        elseif ($cmd === 'follow') {          // follower: pull + check now (cron: every minute or so)
+            if (!is_follower()) { echo "this site is not a follower (set FOLLOW_URL at the top of the file)\n"; exit(1); }
+            $r = follow_sync(50); echo json_encode(follow_status(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n"; exit(empty($r['alarm']) && empty($r['error']) ? 0 : 2);
+        }
+        elseif ($cmd === 'follow-reset') { $s = follow_state(); unset($s['alarm'], $s['error']); follow_save($s); echo "follower alarm cleared - it checks again on the next pull\n"; }
         elseif ($cmd === 'reset-admin') { db()->exec("DELETE FROM meta WHERE k IN ('admin_hash','seed_salt','seed_nonce','seed_ct','seed_plain_demo')"); @unlink(KEY_FILE); echo "admin cleared — reopen the page to install again\n"; }
-        else echo "EVOTE v2\n  php evote.php id\n  php evote.php export > ledger.txt\n  php evote.php reset-admin\n";
+        else echo "EVOTE v2\n  php evote.php id\n  php evote.php export > ledger.txt\n  php evote.php reset-admin\n  php evote.php follow        (follower: pull + check now)\n  php evote.php follow-reset  (follower: clear a stop and check again)\n";
     } catch (Throwable $e) { fwrite(STDERR, 'error: ' . $e->getMessage() . "\n"); exit(1); }
     exit(0);
+}
+
+
+/* ---------------------------------------------------------------- follower mode
+   A follower keeps its own copy of a main site's ledger. It pulls every line in the main site's order and
+   checks each one itself with the same rules as the main site (signatures, nonces, coin owner, double
+   spending, amounts, supply caps, frozen tokens, one vote per coin per round...), keeping the same line
+   numbers. At every signed checkpoint of the main site it recomputes the whole state itself and only
+   serves that checkpoint to wallets when its own state is identical. Site settings that are not on the
+   ledger (who may issue coins, the main ballot's options / closed state, token fee rates) and the time a
+   line arrived come from the main site. Wallets use a follower like the main site: reads are answered
+   here, new lines are passed on to the main site. If the main site is gone for good, its owner can turn
+   the follower into the main site with the issuer key (promote). */
+function follow_url(): string {
+    if (meta_get('follow_promoted') === '1') return '';
+    return FOLLOW_URL !== '' ? FOLLOW_URL : (string)(meta_get('follow_url') ?? '');
+}
+function is_follower(): bool { return follow_url() !== ''; }
+function ev_now(): int { return $GLOBALS['EV_NOW'] ?? time(); }
+function ev_trusted(): bool { return !empty($GLOBALS['EV_TRUST']); }
+function follow_state(): array { return json_decode((string)(meta_get('follow_state') ?? ''), true) ?: []; }
+function follow_save(array $s): void { meta_set('follow_state', json_encode($s, JSON_UNESCAPED_SLASHES)); }
+function follow_call(string $action, array $body = [], int $timeout = 15, ?string $url = null): array {
+    $url = $url ?? follow_url();
+    $url .= (strpos($url, '?') === false ? '?' : '&') . 'action=' . rawurlencode($action);
+    $json = json_encode((object)$body, JSON_UNESCAPED_SLASHES); $err = ''; $code = 0;
+    if (function_exists('curl_init')) {
+        $c = curl_init($url);
+        curl_setopt_array($c, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $json, CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'], CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_CONNECTTIMEOUT => min(8, $timeout), CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => 'EVOTE-follower/1']);
+        $raw = curl_exec($c); $code = (int)curl_getinfo($c, CURLINFO_HTTP_CODE); $err = curl_error($c); curl_close($c);
+    } else {
+        $ctx = stream_context_create(['http' => ['method' => 'POST', 'content' => $json, 'timeout' => $timeout, 'ignore_errors' => true, 'follow_location' => 0,
+            'header' => "Content-Type: application/json\r\nAccept: application/json\r\nUser-Agent: EVOTE-follower/1\r\n"]]);
+        $raw = @file_get_contents($url, false, $ctx);
+        if (isset($http_response_header[0]) && preg_match('/\s(\d{3})\b/', $http_response_header[0], $m)) $code = (int)$m[1];
+    }
+    if ($raw === false || $raw === '') throw new RuntimeException('the main site can\'t be reached' . ($err !== '' ? " ($err)" : ''));
+    $j = json_decode((string)$raw, true);
+    if (!is_array($j)) throw new RuntimeException("the main site answered (HTTP $code) with something that isn't EVOTE data - check the address" . ($code >= 300 && $code < 400 ? ' (it redirects: use the final https address)' : ''));
+    $j['_http'] = $code;
+    return $j;
+}
+function follow_mirror(array $boot): void {          // site settings that are not on the ledger: shown here like on the main site
+    $db = db(); $db->beginTransaction();
+    try {
+        $db->exec('DELETE FROM issuers');
+        $q = $db->prepare('INSERT OR IGNORE INTO issuers(pub,label,added) VALUES(?,?,?)');
+        foreach ((array)($boot['issuers'] ?? []) as $i) if (is_array($i) && is_string($i['pub'] ?? null)) $q->execute([$i['pub'], (string)($i['label'] ?? ''), time()]);
+        foreach ((array)($boot['labels'] ?? []) as $p => $l) if (is_string($p) && is_string($l)) label_set($p, $l);
+        if (is_array($boot['ballot'] ?? null)) meta_set('ballot', json_encode($boot['ballot']));
+        if (is_array($boot['tokenFees'] ?? null) && defined('ASSET_FEE_PCT')) {
+            $f = $boot['tokenFees'];
+            meta_set('asset_fee_pct', (string)(int)($f['pct'] ?? ASSET_FEE_PCT)); meta_set('asset_flat_fee', (string)(int)($f['flat'] ?? ASSET_FLAT_FEE));
+            meta_set('asset_modes', implode(',', array_intersect(['pct', 'flat'], (array)($f['modes'] ?? ['pct', 'flat']))));
+        }
+        meta_set('faucet', '0');
+        $db->commit();
+    } catch (Throwable $e) { if ($db->inTransaction()) $db->rollBack(); throw $e; }
+}
+function follow_last_id(): int { return (int)db()->query('SELECT COALESCE(MAX(id),0) FROM lines')->fetchColumn(); }
+// compare our own state with one of the main site's signed checkpoints, taken when we are exactly at its line
+function follow_check_checkpoint(array $c): ?string {
+    $msg = checkpoint_message($c); $sig = base64_decode((string)($c['sig'] ?? ''), true); $raw = raw_from_pub_id(server_pub());
+    if ($raw === null || $sig === false || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !sodium_crypto_sign_verify_detached($sig, $msg, $raw))
+        return 'the checkpoint is not signed by the main site\'s issuer key';
+    $b = checkpoint_build();
+    if (!$b || $b['line_id'] !== (int)$c['line_id']) return 'not at the checkpoint\'s line';
+    if ($b['count'] !== (int)$c['count']) return "a different number of lines (here {$b['count']}, main site {$c['count']})";
+    if ($b['head'] !== $c['head']) return 'a different chain of lines (the line hashes up to it differ)';
+    if ($b['state_hash'] !== $c['state_hash']) return 'a different state (coins, owners, votes or tokens differ)';
+    $db = db();                               // identical: keep it, wallets here start from it (same bytes the main site signed)
+    $db->prepare('INSERT OR REPLACE INTO checkpoints(line_id,count,head,state_hash,created,sig,data) VALUES(?,?,?,?,?,?,?)')
+       ->execute([(int)$c['line_id'], (int)$c['count'], $c['head'], $c['state_hash'], (int)$c['created'], $c['sig'], gzcompress($b['data'], 6)]);
+    meta_set('chain_id', (string)$b['cid']); meta_set('chain_head', $b['head']);
+    $db->exec('DELETE FROM checkpoints WHERE line_id NOT IN (SELECT line_id FROM checkpoints ORDER BY line_id DESC LIMIT ' . CHECKPOINTS_KEEP . ')');
+    return null;
+}
+function follow_sync(float $budget): array {
+    if (!is_follower()) return ['ok' => false, 'err' => 'not a follower'];
+    if (!is_dir(DATA_DIR)) db();
+    $lock = @fopen(DATA_DIR . '/follow.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) return ['ok' => true, 'busy' => true];   // another visitor is already pulling
+    $t0 = microtime(true); $s = follow_state(); $added = 0;
+    $s['tried'] = time(); unset($s['error']);
+    try {
+        if (!empty($s['alarm']) && ($s['alarm']['kind'] ?? '') !== 'line') { follow_save($s); return ['ok' => false, 'alarm' => $s['alarm']]; }
+        $boot = follow_call('boot', [], 10);
+        if (empty($boot['ok']) || empty($boot['installed']) || empty($boot['serverPub'])) throw new RuntimeException('the main site is not an installed EVOTE site');
+        if (server_pub() === '') meta_set('server_pub', (string)$boot['serverPub']);
+        if (!hash_equals(server_pub(), (string)$boot['serverPub'])) {
+            $s['alarm'] = ['kind' => 'key', 'at' => time(), 'err' => 'the main site now has a different issuer key - it is not the ledger this site has been following'];
+            follow_save($s); return ['ok' => false, 'alarm' => $s['alarm']];
+        }
+        follow_mirror($boot);
+        $s['main_lines'] = (int)($boot['counts']['lines'] ?? 0);
+        $cps = [];                            // the main site's signed checkpoints, oldest first
+        try { $r = follow_call('checkpoints', [], 10); if (!empty($r['ok'])) $cps = (array)$r['checkpoints']; } catch (Throwable $e) {}
+        if (!$cps && is_array($boot['checkpoint'] ?? null)) $cps = [$boot['checkpoint']];
+        usort($cps, fn($a, $b) => (int)$a['line_id'] <=> (int)$b['line_id']);
+        $last = follow_last_id(); $verified = (int)($s['verified'] ?? 0);
+        foreach ($cps as $c) if ((int)$c['line_id'] < $last && (int)$c['line_id'] > $verified) { $s['missed'] = (int)($s['missed'] ?? 0) + 1; $verified = (int)$c['line_id']; }
+        $s['verified'] = $verified;
+        for (;;) {
+            $target = null;                   // the next checkpoint to compare at
+            foreach ($cps as $c) if ((int)$c['line_id'] > $verified) { $target = $c; break; }
+            if ($target && (int)$target['line_id'] === $last) {
+                $why = follow_check_checkpoint($target);
+                if ($why !== null) { $s['alarm'] = ['kind' => 'checkpoint', 'at' => time(), 'line' => $last, 'err' => "at the main site's checkpoint (line $last) this copy has $why"]; break; }
+                $verified = $last; $s['verified'] = $verified; $s['cp_ok'] = (int)($s['cp_ok'] ?? 0) + 1; $s['cp_at'] = time();
+                continue;
+            }
+            if (microtime(true) - $t0 > $budget) break;
+            $r = follow_call('pull', ['since' => $last], 20);
+            if (empty($r['ok'])) throw new RuntimeException('the main site refused to send lines: ' . (string)($r['err'] ?? '?'));
+            $lines = (array)($r['lines'] ?? []);
+            if (!$lines) break;
+            $stop = false;
+            foreach ($lines as $l) {
+                $id = (int)($l['id'] ?? 0); $line = (string)($l['line'] ?? '');
+                if ($id <= $last) continue;
+                if ($target && $id > (int)$target['line_id']) break;          // compare at the checkpoint first
+                $GLOBALS['EV_FORCE_ID'] = $id; $GLOBALS['EV_NOW'] = (int)($l['recv'] ?? 0) ?: time(); $GLOBALS['EV_TRUST'] = true;
+                try { $res = strlen($line) > MAX_LINE_BYTES ? ['ok' => false, 'err' => 'oversize'] : ingest_one($line); }
+                finally { unset($GLOBALS['EV_FORCE_ID'], $GLOBALS['EV_NOW'], $GLOBALS['EV_TRUST']); }
+                if (!$res['ok']) {
+                    $s['alarm'] = ['kind' => 'line', 'at' => time(), 'line' => $id, 'hash' => hash('sha256', trim($line)),
+                                   'err' => "the main site's line $id is refused here: " . $res['err']];
+                    $stop = true; break;
+                }
+                unset($s['alarm']); $last = $id; $added++;
+                if (microtime(true) - $t0 > $budget) { $stop = true; break; }
+            }
+            if ($stop) break;
+            // a short batch = caught up, unless we stopped exactly on a checkpoint that still has to be compared
+            if (count($lines) < 400 && !($target && (int)$target['line_id'] === $last)) break;
+        }
+        $s['ok_at'] = time();
+    } catch (Throwable $e) {
+        $s['error'] = $e->getMessage();
+    } finally {
+        follow_save($s);
+        flock($lock, LOCK_UN); fclose($lock);
+    }
+    return ['ok' => empty($s['error']) && empty($s['alarm']), 'added' => $added, 'error' => $s['error'] ?? null, 'alarm' => $s['alarm'] ?? null];
+}
+function follow_status(): array {
+    $s = follow_state(); $here = (int)db()->query('SELECT COUNT(*) FROM lines')->fetchColumn();
+    return ['follower' => is_follower(), 'following' => follow_url(), 'promoted' => meta_get('follow_promoted') === '1',
+            'lines' => $here, 'main_lines' => $s['main_lines'] ?? null, 'behind' => isset($s['main_lines']) ? max(0, (int)$s['main_lines'] - $here) : null,
+            'last_line' => follow_last_id(), 'last_ok' => (int)($s['ok_at'] ?? 0), 'last_try' => (int)($s['tried'] ?? 0),
+            'checkpoint_matched' => (int)($s['verified'] ?? 0), 'checkpoints_matched' => (int)($s['cp_ok'] ?? 0), 'checkpoints_missed' => (int)($s['missed'] ?? 0),
+            'alarm' => $s['alarm'] ?? null, 'error' => $s['error'] ?? null, 'every' => FOLLOW_EVERY];
+}
+// the issuer key as pasted: the SEED=... line of issuer-key.php (or the whole file), base64 or 64 hex characters
+function follow_seed_from(string $t): ?string {
+    $t = trim($t);
+    if (preg_match('/SEED=([A-Za-z0-9+\/=]+)/', $t, $m)) $t = $m[1];
+    if (preg_match('/^[0-9a-fA-F]{64}$/', $t)) return hex2bin($t);
+    $b = base64_decode($t, true);
+    return ($b !== false && strlen($b) === 32) ? $b : null;
+}
+// on a follower: writes go to the main site, reads are answered here after a short catch-up
+function follow_route(string $action, array $in): void {
+    if ($action === 'push' || $action === 'redeem') {
+        try { $r = follow_call($action, $in, 30); }
+        catch (Throwable $e) { out(['ok' => false, 'err' => 'this site follows ' . follow_url() . ', which can\'t be reached right now: ' . $e->getMessage()], 502); }
+        $code = (int)($r['_http'] ?? 200); unset($r['_http']);
+        if (!empty($r['ok'])) {
+            try { follow_sync(3); } catch (Throwable $e) {}
+            if ($action === 'push') $r['last'] = follow_last_id();
+            $r['via'] = 'main site';
+        }
+        out($r, $code >= 200 && $code < 600 ? $code : 502);
+    }
+    if ($action === 'claim') out(['ok' => false, 'err' => 'free coins come from the main site: ' . follow_url()], 409);
+    if ($action === 'install') out(['ok' => false, 'err' => 'this site follows ' . follow_url() . ' - there is nothing to install'], 409);
+    if ($action === 'admin') out(['ok' => false, 'err' => 'this site is a follower - use the main site\'s admin (or take over with the issuer key)'], 409);
+    if ($action === 'follow' || $action === 'promote' || $action === 'sig') return;
+    $s = follow_state();
+    if (time() - (int)($s['tried'] ?? 0) >= FOLLOW_EVERY) { try { follow_sync(FOLLOW_BUDGET); } catch (Throwable $e) {} }
 }
 
 /* ---------------------------------------------------------------- router */
@@ -895,19 +1096,31 @@ if ($action === '') {                       // serve the app
     if (stripos((string)($_SERVER['CONTENT_TYPE'] ?? ''), 'application/json') === false) out(['ok' => false, 'err' => 'application/json required'], 415);
     $in = body();
     try {
+        if (is_follower()) follow_route($action, $in);   // writes are forwarded / refused there; reads continue below
         switch ($action) {
 
         case 'boot': {
-            $installed = meta_get('admin_hash') !== null;
+            $installed = meta_get('admin_hash') !== null || (is_follower() && server_pub() !== '');
             $iss = []; foreach (db()->query('SELECT pub,label FROM issuers') as $r) $iss[] = ['pub' => $r['pub'], 'label' => $r['label']];
             out(['ok' => true, 'mode' => 'server', 'installed' => $installed, 'serverPub' => server_pub(),
                  'issuers' => $iss, 'labels' => labels_all(), 'ballot' => ballot(),
                  'faucet' => meta_get('faucet') !== '0', 'counts' => $installed ? counts() : ['lines' => 0, 'tokens' => 0, 'votes' => 0, 'spent' => 0, 'conflicts' => 0],
-                 'installGuard' => INSTALL_KEY !== '', 'ts' => time(), 'maxMint' => MAX_MINT, 'maxCoinWeight' => MAX_COIN_WEIGHT, 'checkpoint' => $installed ? checkpoint_meta() : null]);
+                 'installGuard' => INSTALL_KEY !== '', 'ts' => time(), 'maxMint' => MAX_MINT, 'maxCoinWeight' => MAX_COIN_WEIGHT, 'checkpoint' => $installed ? checkpoint_meta() : null,
+                 'follow' => is_follower() ? follow_status() : null]);
         }
 
         case 'install': {
             if (meta_get('admin_hash') !== null) out(['ok' => false, 'err' => 'already installed'], 409);
+            if (($fu = trim((string)($in['follow'] ?? ''))) !== '') {      // become a follower of an existing main site
+                if (INSTALL_KEY !== '' && !hash_equals(INSTALL_KEY, (string)($in['installKey'] ?? ''))) out(['ok' => false, 'err' => 'install key rejected'], 403);
+                if (!preg_match('~^https?://[^\s/?#]+~i', $fu) || strlen($fu) > 500) out(['ok' => false, 'err' => 'the main site address must start with https:// (or http://)'], 400);
+                try { $mb = follow_call('boot', [], 10, $fu); } catch (Throwable $e) { out(['ok' => false, 'err' => $e->getMessage()], 400); }
+                if (empty($mb['ok']) || empty($mb['installed']) || empty($mb['serverPub'])) out(['ok' => false, 'err' => 'that address is not an installed EVOTE site'], 400);
+                if (!empty($mb['follow'])) out(['ok' => false, 'err' => 'that site is itself a follower - follow its main site instead: ' . (string)($mb['follow']['following'] ?? '')], 400);
+                meta_set('server_pub', (string)$mb['serverPub']); meta_set('follow_url', $fu);
+                $r = follow_sync(FOLLOW_BUDGET);
+                out(['ok' => true, 'serverPub' => server_pub(), 'follow' => follow_status(), 'seeded' => 0]);
+            }
             $tok = (string)($in['token'] ?? '');
             if (strlen($tok) < 8) out(['ok' => false, 'err' => 'admin token must be at least 8 characters'], 400);
             if (INSTALL_KEY !== '' && !hash_equals(INSTALL_KEY, (string)($in['installKey'] ?? ''))) out(['ok' => false, 'err' => 'install key rejected'], 403);
@@ -940,6 +1153,42 @@ if ($action === '') {                       // serve the app
             if (!$r) out(['ok' => true, 'checkpoint' => null]);
             out(['ok' => true, 'checkpoint' => ['line_id' => (int)$r['line_id'], 'count' => (int)$r['count'], 'head' => $r['head'], 'state_hash' => $r['state_hash'],
                  'created' => (int)$r['created'], 'sig' => $r['sig']], 'data' => gzuncompress($r['data'])]);
+        }
+
+        case 'checkpoints': {       // the signed checkpoints kept (no state data): a follower compares its own state at each
+            $rows = db()->query('SELECT line_id, count, head, state_hash, created, sig FROM checkpoints ORDER BY line_id ASC')->fetchAll(PDO::FETCH_ASSOC);
+            out(['ok' => true, 'checkpoints' => array_map(fn($r) => ['line_id' => (int)$r['line_id'], 'count' => (int)$r['count'], 'head' => $r['head'],
+                 'state_hash' => $r['state_hash'], 'created' => (int)$r['created'], 'sig' => $r['sig']], $rows)]);
+        }
+
+        case 'follow': {            // follower status (public: what it follows, how far, last check, any stop)
+            if (!empty($in['now']) && is_follower()) { $st = follow_state(); if (time() - (int)($st['tried'] ?? 0) >= 3) follow_sync(FOLLOW_BUDGET); }
+            out(['ok' => true] + follow_status());
+        }
+
+        case 'promote': {           // follower -> main site, with the main site's issuer key (only its owner has it)
+            if (!is_follower()) out(['ok' => false, 'err' => 'this site is not a follower'], 409);
+            if (($w = admin_wait()) > 0) out(['ok' => false, 'err' => "too many wrong tries - try again in $w s"], 429);
+            $tok = (string)($in['token'] ?? '');
+            if (strlen($tok) < 8) out(['ok' => false, 'err' => 'choose an admin token of at least 8 characters'], 400);
+            $seed = follow_seed_from((string)($in['key'] ?? ''));
+            if ($seed === null || !hash_equals(server_pub(), pub_id_from_raw(sodium_crypto_sign_publickey(sodium_crypto_sign_seed_keypair($seed))))) {
+                admin_fail(); out(['ok' => false, 'err' => 'that is not the main site\'s issuer key'], 403);
+            }
+            admin_clear();
+            if (empty($in['skip_sync'])) { try { follow_sync(20); } catch (Throwable $e) {} }   // last catch-up while the main site may still answer
+            $salt = random_bytes(SODIUM_CRYPTO_PWHASH_SALTBYTES);
+            $k = sodium_crypto_pwhash(32, $tok, $salt, SODIUM_CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE, SODIUM_CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE, SODIUM_CRYPTO_PWHASH_ALG_ARGON2ID13);
+            $n = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
+            if (!issuer_seed_put($seed)) out(['ok' => false, 'err' => 'cannot write ' . KEY_FILE . ' - check folder permissions'], 500);
+            meta_set('seed_ct', base64_encode(sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($seed, '', $n, $k)));
+            meta_set('seed_salt', base64_encode($salt)); meta_set('seed_nonce', base64_encode($n));
+            meta_set('admin_hash', sodium_crypto_pwhash_str($tok, SODIUM_CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE, SODIUM_CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE));
+            db()->prepare('INSERT OR IGNORE INTO issuers(pub,label,added) VALUES(?,?,?)')->execute([server_pub(), 'treasury issuer', time()]);
+            $was = follow_url(); $st = follow_state();
+            meta_set('follow_promoted', '1'); meta_set('follow_promoted_from', $was);
+            out(['ok' => true, 'lines' => follow_last_id(), 'alarm' => $st['alarm'] ?? null,
+                 'note' => "This site is now the main site (it followed $was). Set FOLLOW_URL back to '' at the top of index.php, point wallets and nodes here, and keep the old main site switched off - two main sites would split the ledger."]);
         }
 
         case 'history': {           // every ledger line of the given coins (voucher / export provenance)
@@ -1010,7 +1259,7 @@ if ($action === '') {                       // serve the app
             if ($l2 !== '' && strlen($l2) <= MAX_LINE_BYTES && strncmp($l2, 'PQ_SELFTEST|2|', 14) === 0) $valid2 = EvoteV2::parse($l2) !== null;
             $smsg = 'EVOTE-SELFTEST|' . hash('sha256', $msg) . ':server';   // domain-separated: can never parse as a ledger line
             out(['ok' => true, 'valid' => $valid, 'valid2' => $valid2, 'serverPub' => server_pub(),
-                 'serverMsg' => $smsg, 'serverSig' => base64_encode(sodium_crypto_sign_detached($smsg, server_sk_raw()))]);
+                 'serverMsg' => $smsg, 'serverSig' => is_follower() ? null : base64_encode(sodium_crypto_sign_detached($smsg, server_sk_raw()))]);
         }
 
         case 'admin': {
@@ -2490,6 +2739,8 @@ function ServerBackend() {
     push: lines => call('push', { lines }),
     claim: pub => call('claim', { pub }),
     selftest: b => call('selftest', b),
+    follow: now => call('follow', now ? { now: 1 } : {}),
+    promote: b => call('promote', b),
     admin: (op, b, tok) => call('admin', Object.assign({ op }, b || {}), tok),
     sig: b => call('sig', b)
   };
@@ -2664,6 +2915,11 @@ function renderBanner() {
   const b = $('banner'); const parts = [];
   if (S.mode === 'local') parts.push(`<div class="banner"><b>Local vault mode.</b> No PHP backend reachable — everything runs in this browser with a locally generated issuer. Admin token: <span class="mono">local-demo</span>. Upload <span class="mono">evote.php</span> to a server to make it shared.</div>`);
   if (S.boot && !S.boot.installed) parts.push(`<div class="banner info"><b>Not installed yet.</b> Complete the install to create the treasury issuer.</div>`);
+  const fo = S.boot && S.boot.follow;
+  if (fo) {
+    if (fo.alarm) parts.push(`<div class="banner"><div style="flex:1"><b>Follower stopped.</b> ${esc(fo.alarm.err)}. It still shows everything up to line ${esc(fo.last_line)}.</div> <button class="btn sm" data-act="follow-status">Details</button></div>`);
+    else parts.push(`<div class="banner info"><div style="flex:1"><b>Follower site.</b> A checked copy of <span class="mono">${esc(fo.following)}</span>: every line is verified here too, and new transactions are passed on to the main site.${fo.behind ? ` ${esc(fo.behind)} line(s) still to copy.` : ''}</div> <button class="btn sm" data-act="follow-status">Status / take over</button></div>`);
+  }
   if (S.st.conflicts.length) parts.push(`<div class="banner"><b>${S.st.conflicts.length} conflict(s) detected.</b> Two different spends reference the same coin — deterministic replay kept the first by (ts, hash). Review them in Admin.</div>`);
   if (S.selftest && !S.selftest.ok) parts.push(`<div class="banner"><b>Crypto self-test failed.</b> ${esc(S.selftest.detail || '')}</div>`);
   b.innerHTML = parts.join('');
@@ -3068,7 +3324,7 @@ async function runSelftest() {
     if (S.backend && S.boot && S.boot.installed) {
       const r = await S.backend.selftest({ msg: dec(msg), pub: k.id, sig: b64(sig), line2 });
       st.server = !!r.valid; st.pqServer = r.valid2 === undefined ? null : r.valid2;
-      st.client = ED.verify(enc(r.serverMsg), unb64(r.serverSig), idToPub(r.serverPub));
+      st.client = r.serverSig ? ED.verify(enc(r.serverMsg), unb64(r.serverSig), idToPub(r.serverPub)) : st.round;   // a follower has no issuer key to sign with
     } else { st.server = st.round; st.client = st.round; st.detail = 'local round-trip (no server installed yet)'; }
     st.ok = st.sha && st.round && st.server && st.client && st.pem && st.pq && st.pqServer !== false;
     if (!st.detail) st.detail = st.ok ? 'JS Ed25519 cross-checked against libsodium' : 'one or more checks failed';
@@ -3421,7 +3677,45 @@ function installModal() {
      <div class="field"><label class="f">Ballot question</label><input id="inQ" value="${esc(b.question)}"></div>
      <div class="field"><label class="f">Options (one per line)</label><textarea id="inOpts" rows="4">${esc(b.options.join('\n'))}</textarea></div>
      <label class="switch" style="margin-bottom:14px"><input type="checkbox" id="inSeed" checked><span class="tr"></span>Seed demo voters &amp; ballots</label>
-     <button class="btn primary" style="width:100%" data-act="install-go">Create treasury &amp; launch</button>`);
+     <button class="btn primary" style="width:100%" data-act="install-go">Create treasury &amp; launch</button>
+     <h4 style="margin:18px 0 6px">…or follow an existing EVOTE site</h4>
+     <p class="tiny muted">This site then keeps a checked copy of that site's ledger (no new coins, no admin here) and can take over if it goes down.</p>
+     <div class="field"><label class="f">Main site address</label><input id="inFollow" placeholder="https://evote.example.org/index.php"></div>
+     <button class="btn" style="width:100%" data-act="install-follow">Follow that site</button>`);
+}
+async function installFollow() {
+  const url = $('inFollow').value.trim(); const btn = document.querySelector('[data-act="install-follow"]');
+  if (!url) { toast('Main site address', 'bad', 'Type the main EVOTE site\'s address first.'); return; }
+  btn.disabled = true; btn.textContent = 'Connecting…';
+  try {
+    const r = await S.backend.install({ follow: url, installKey: $('inKey') ? $('inKey').value : '' });
+    closeAll(); toast('Following ' + url, 'ok', `${(r.follow && r.follow.lines) || 0} lines copied and checked so far.`);
+    await boot(true); onboarding();
+  } catch (e) { toast('Could not follow that site', 'bad', String(e.message || e)); btn.disabled = false; btn.textContent = 'Follow that site'; }
+}
+function followAgo(ts) { return ts ? ago(ts) : 'never'; }
+async function followModal() {
+  let f = null; try { f = await S.backend.follow(true); } catch (e) { toast('Follower status', 'bad', String(e.message || e)); return; }
+  if (S.boot) S.boot.follow = f.follower ? f : null;
+  openModal(`<h3>Follower status</h3><p class="muted">This site keeps its own copy of <span class="mono">${esc(f.following)}</span>. Each line is checked here with the same rules, and at every signed checkpoint of the main site the whole state is recomputed and compared.</p>`,
+    `<dl class="kv2">
+      <dt>lines here</dt><dd>${esc(f.lines)}${f.main_lines != null ? ` of ${esc(f.main_lines)} on the main site` : ''}</dd>
+      <dt>last pull</dt><dd>${esc(followAgo(f.last_ok))}${f.error ? ` - <span style="color:var(--red)">${esc(f.error)}</span>` : ''}</dd>
+      <dt>checkpoints matched</dt><dd>${esc(f.checkpoints_matched)}${f.checkpoint_matched ? ` (latest at line ${esc(f.checkpoint_matched)})` : ''}</dd>
+      <dt>state</dt><dd>${f.alarm ? `<span style="color:var(--red)">stopped: ${esc(f.alarm.err)}</span>` : 'in agreement with the main site'}</dd></dl>
+     <h4 style="margin:16px 0 6px">Take over (main site gone for good)</h4>
+     <p class="tiny muted">Paste the main site's issuer key (the line starting with SEED in evote-data/issuer-key.php on the main site) and choose an admin token. This site then becomes the main site. Only do this if the old main site stays switched off.</p>
+     <div class="field"><label class="f">Issuer key</label><input id="fpKey" type="password" placeholder="the SEED line, or the whole file"></div>
+     <div class="field"><label class="f">New admin token (min 8 chars)</label><input id="fpTok" type="password"></div>
+     <button class="btn" style="width:100%" data-act="follow-promote">Make this the main site</button>`);
+}
+async function followPromote() {
+  const btn = document.querySelector('[data-act="follow-promote"]'); btn.disabled = true; btn.textContent = 'Checking the key…';
+  try {
+    const r = await S.backend.promote({ key: $('fpKey').value, token: $('fpTok').value });
+    S.ui.adminToken = $('fpTok').value; closeAll(); toast('This is now the main site', 'ok', r.note || '');
+    await boot(true);
+  } catch (e) { toast('Take over refused', 'bad', String(e.message || e)); btn.disabled = false; btn.textContent = 'Make this the main site'; }
 }
 async function installGo() {
   const token = $('inTok').value;
@@ -3626,6 +3920,9 @@ document.addEventListener('click', async e => {
     case 'wallet-forget': { const f = S.walletFile; S.key = null; S.walletFile = null; S.pass = ''; LS.del('wallet'); sessionStorage.removeItem('evote.pass'); render();
       toast('Wallet forgotten', 'warn', 'Removed from this browser.', 'Undo', () => { S.walletFile = f; LS.set('wallet', f); render(); }); break; }
     case 'install-go': await installGo(); break;
+    case 'install-follow': await installFollow(); break;
+    case 'follow-status': await followModal(); break;
+    case 'follow-promote': await followPromote(); break;
     case 'selftest': await runSelftest(); toast('Self-test complete', S.selftest.ok ? 'ok' : 'bad', S.selftest.detail); break;
   }
 });

@@ -5,6 +5,7 @@ TARGET    = evote-lite
 SOURCES  += src/main.cpp src/mainwindow.cpp src/core.cpp src/mldsa.cpp src/ledger.cpp
 HEADERS  += src/mainwindow.h src/core.h src/mldsa.h src/ledger.h
 LIBS     += -lssl -lcrypto
+include(src/qr/qr.pri)
 
 # macOS with Homebrew OpenSSL. Checks the brew folder your newer3 node .pro uses (~/Desktop/brew),
 # then the standard Homebrew places; OpenSSL 1.1 or 3 both work. Set OPENSSL=... on the qmake line to override.

@@ -177,6 +177,10 @@ QJsonObject walletEncrypt(const Key &k, const QString &pass, const QString &labe
 // ---------------------------------------------------------------- lines
 QString Line::coin() const {
     if (type == "SIGNED_VOTE") return p.value(6);
+    if (type == "SIGNED_ASSET_ISSUE") return p.value(6);                        // the new token coin
+    if (type == "SIGNED_ASSET") return p.value(9) == "pct" ? sha256Hex(("EVOTE-ASSET-FEE|" + p.value(5)).toUtf8()) : QString();   // the treasury's fee coin
+    if (type == "SIGNED_ASSET_FREEZE") return QString();
+    if (type == "SIGNED_BALLOT" || type == "SIGNED_BALLOT_CLOSE" || type == "SIGNED_BVOTE") return QString();   // ballot rounds: not part of any coin's chain
     return p.value(5);
 }
 bool isV2Address(const QString &a) { static const QRegularExpression re("^E2[0-9a-f]{64}$"); return re.match(a).hasMatch(); }

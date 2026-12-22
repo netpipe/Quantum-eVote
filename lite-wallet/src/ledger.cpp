@@ -4,6 +4,8 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSet>
+#include <QJsonArray>
+#include <QRegularExpression>
 #include <QUuid>
 #include <QVariant>
 
@@ -25,6 +27,11 @@ OfflineLedger::OfflineLedger(const QString &file) {
     q.exec("CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY, hash TEXT UNIQUE NOT NULL, coin TEXT, line TEXT NOT NULL)");
     q.exec("CREATE INDEX IF NOT EXISTS idx_lines_coin ON lines(coin)");
     q.exec("CREATE TABLE IF NOT EXISTS seen (coin TEXT NOT NULL, line_hash TEXT NOT NULL, recipient TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(coin, line_hash))");
+    q.exec("CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, creator TEXT NOT NULL, symbol TEXT NOT NULL, name TEXT NOT NULL, cap INTEGER NOT NULL,"
+           " minted INTEGER NOT NULL, fee_mode TEXT NOT NULL, frozen INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL)");
+    bool hasAsset = false;                                  // copies made before user tokens: add the column once
+    { QSqlQuery c(db); c.exec("PRAGMA table_info(coins)"); while (c.next()) if (c.value(1).toString() == "asset") hasAsset = true; }
+    if (!hasAsset) q.exec("ALTER TABLE coins ADD COLUMN asset TEXT NOT NULL DEFAULT ''");
 }
 OfflineLedger::~OfflineLedger() { db.close(); db = QSqlDatabase(); QSqlDatabase::removeDatabase(conn); }
 
@@ -37,7 +44,7 @@ void OfflineLedger::setMeta(const QString &k, const QString &v) {
 }
 void OfflineLedger::reset() {
     QSqlQuery q(db);
-    for (const char *t : {"DELETE FROM meta", "DELETE FROM coins", "DELETE FROM lines", "DELETE FROM seen"}) q.exec(t);
+    for (const char *t : {"DELETE FROM meta", "DELETE FROM coins", "DELETE FROM lines", "DELETE FROM seen", "DELETE FROM assets"}) q.exec(t);
 }
 qint64 OfflineLedger::lineCount() const { return meta("total_lines", "0").toLongLong(); }
 QDateTime OfflineLedger::syncedAt() const {
@@ -56,9 +63,46 @@ QJsonObject OfflineLedger::ballot() const { return QJsonDocument::fromJson(meta(
 
 QVector<Coin> OfflineLedger::coinsOf(const QString &owner) const {
     QVector<Coin> out; QSqlQuery q(db);
-    q.prepare("SELECT hash, amount FROM coins WHERE owner=? AND spent=0 ORDER BY updated"); q.addBindValue(owner); q.exec();
+    q.prepare("SELECT hash, amount FROM coins WHERE owner=? AND spent=0 AND asset='' ORDER BY updated"); q.addBindValue(owner); q.exec();
     while (q.next()) { Coin c; c.hash = q.value(0).toString(); c.amount = q.value(1).toLongLong(); c.owner = owner; out << c; }
     return out;
+}
+QVector<TokenBalance> OfflineLedger::tokensOf(const QString &owner) const {
+    QVector<TokenBalance> out; QMap<QString, int> at; QSqlQuery q(db);
+    q.prepare("SELECT c.hash, c.amount, c.asset, a.symbol, a.name, a.frozen FROM coins c JOIN assets a ON a.id=c.asset"
+              " WHERE c.owner=? AND c.spent=0 AND c.asset<>'' ORDER BY a.symbol, c.updated");
+    q.addBindValue(owner); q.exec();
+    while (q.next()) {
+        const QString id = q.value(2).toString();
+        if (!isCarried(id)) continue;                   // not downloaded: its coins here may be out of date
+        if (!at.contains(id)) { TokenBalance b; b.id = id; b.symbol = q.value(3).toString(); b.name = q.value(4).toString(); b.frozen = q.value(5).toInt(); at[id] = out.size(); out << b; }
+        Coin c; c.hash = q.value(0).toString(); c.amount = q.value(1).toLongLong(); c.owner = owner;
+        TokenBalance &b = out[at[id]]; b.amount += c.amount; b.coins << c;
+    }
+    return out;
+}
+QVector<Asset> OfflineLedger::assets() const {
+    QVector<Asset> out; QSqlQuery q(db);
+    q.exec("SELECT id, creator, symbol, name, cap, minted, fee_mode, frozen, ts FROM assets ORDER BY symbol");
+    while (q.next()) { Asset a; a.id = q.value(0).toString(); a.creator = q.value(1).toString(); a.symbol = q.value(2).toString(); a.name = q.value(3).toString();
+                       a.cap = q.value(4).toLongLong(); a.minted = q.value(5).toLongLong(); a.feeMode = q.value(6).toString(); a.frozen = q.value(7).toInt(); a.ts = q.value(8).toLongLong(); out << a; }
+    return out;
+}
+Asset OfflineLedger::asset(const QString &id) const {
+    for (const Asset &a : assets()) if (a.id == id) return a;
+    return Asset();
+}
+QStringList OfflineLedger::carried() const {
+    QStringList out; for (const QJsonValue &v : QJsonDocument::fromJson(meta("carry_ids", "[]").toUtf8()).array()) out << v.toString();
+    return out;
+}
+void OfflineLedger::setCarry(bool all, const QStringList &ids) {
+    QStringList sorted = ids; sorted.sort(); sorted.removeDuplicates();
+    if (all == carryAll() && (all || sorted == carried())) return;
+    setMeta("carry", all ? "all" : "some");
+    setMeta("carry_ids", QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(sorted)).toJson(QJsonDocument::Compact)));
+    QSqlQuery q(db);                                    // rebuild from the signed checkpoint on the next sync
+    for (const char *t : {"DELETE FROM coins", "DELETE FROM lines", "DELETE FROM assets", "DELETE FROM meta WHERE k IN ('cursor','checkpoint','total_lines','synced_at')"}) q.exec(t);
 }
 QStringList OfflineLedger::historyOf(const QString &coin) const {
     QStringList out; QSqlQuery q(db);
@@ -79,16 +123,18 @@ bool OfflineLedger::applyLine(const Line &l, qint64 id, QString &why) {
     else if (l.type == "SIGNED_ISSUE" && l.p.size() == 8) {
         if (!issuers.contains(l.pub)) why = "issuer not on the server's issuer list";
         else {
-            q.prepare("INSERT OR IGNORE INTO coins(hash,owner,amount,spent,issuer,updated,last) VALUES(?,?,?,0,?,?,?)");
+            q.prepare("INSERT OR IGNORE INTO coins(hash,owner,amount,spent,issuer,updated,last,asset) VALUES(?,?,?,0,?,?,?,'')");
             for (const QVariant &v : {QVariant(l.p[5]), QVariant(l.p[6]), QVariant(l.p[7].toLongLong()), QVariant(l.pub), QVariant(l.ts), QVariant(l.hash)}) q.addBindValue(v);
             applied = q.exec();
         }
     } else if ((l.type == "SIGNED_TRANSFER" && l.p.size() == 9) || (l.type == "SIGNED_VOTE" && l.p.size() == 7)) {
-        q.prepare("SELECT owner, spent, amount FROM coins WHERE hash=?"); q.addBindValue(l.coin()); q.exec();
+        q.prepare("SELECT owner, spent, amount, asset FROM coins WHERE hash=?"); q.addBindValue(l.coin()); q.exec();
         if (!q.next()) why = "unknown coin";
         else if (q.value(0).toString() != l.pub) why = "signer is not the owner";
         else if (q.value(1).toInt()) why = "coin already spent";
         else if (l.type == "SIGNED_TRANSFER" && q.value(2).toLongLong() != l.p[7].toLongLong()) why = "amount mismatch";
+        else if (l.type == "SIGNED_VOTE" && !q.value(3).toString().isEmpty()) why = "only EVOTE coins can vote";
+        else if (l.type == "SIGNED_TRANSFER" && !q.value(3).toString().isEmpty() && asset(q.value(3).toString()).frozen) why = "token frozen";
         else {
             QSqlQuery u(db);
             if (l.type == "SIGNED_TRANSFER") { u.prepare("UPDATE coins SET owner=?, updated=?, last=? WHERE hash=?"); u.addBindValue(l.p[6]); }
@@ -96,6 +142,49 @@ bool OfflineLedger::applyLine(const Line &l, qint64 id, QString &why) {
             u.addBindValue(l.ts); u.addBindValue(l.hash); u.addBindValue(l.coin());
             applied = u.exec();
         }
+    } else if (l.type == "SIGNED_ASSET" && l.p.size() == 11) {          // a user token is created
+        static const QRegularExpression hex64("^[0-9a-f]{64}$"), symRe("^[A-Z0-9]{2,10}$");
+        const QString aid = l.p[5], sym = QString::fromUtf8(QByteArray::fromBase64(l.p[6].toLatin1())), name = QString::fromUtf8(QByteArray::fromBase64(l.p[7].toLatin1()));
+        bool okc = false; const qint64 cap = l.p[8].toLongLong(&okc);
+        QSqlQuery t(db); t.prepare("SELECT 1 FROM assets WHERE id=? OR symbol=?"); t.addBindValue(aid); t.addBindValue(sym); t.exec();
+        if (!hex64.match(aid).hasMatch() || !symRe.match(sym).hasMatch() || sym == "EVOTE" || !okc || cap < 1 || cap > 1000000000) why = "token values";
+        else if (t.next()) why = "token id or symbol already exists";
+        else {
+            qint64 minted = 0;
+            if (l.p[9] == "pct") {                       // the treasury's share: one coin every replica makes the same way
+                const qint64 fee = (cap * l.p[10].toLongLong() + 99) / 100;
+                if (fee > 0) {
+                    QSqlQuery c(db); c.prepare("INSERT OR IGNORE INTO coins(hash,owner,amount,spent,issuer,updated,last,asset) VALUES(?,?,?,0,?,?,?,?)");
+                    for (const QVariant &v : {QVariant(l.coin()), QVariant(meta("server_pub")), QVariant(fee), QVariant(l.pub), QVariant(l.ts), QVariant(l.hash), QVariant(aid)}) c.addBindValue(v);
+                    c.exec(); minted = fee;
+                }
+            }
+            q.prepare("INSERT INTO assets(id,creator,symbol,name,cap,minted,fee_mode,frozen,ts) VALUES(?,?,?,?,?,?,?,0,?)");
+            for (const QVariant &v : {QVariant(aid), QVariant(l.pub), QVariant(sym), QVariant(name), QVariant(cap), QVariant(minted), QVariant(l.p[9]), QVariant(l.ts)}) q.addBindValue(v);
+            applied = q.exec();
+        }
+    } else if (l.type == "SIGNED_ASSET_ISSUE" && l.p.size() == 9) {   // the creator mints, up to the cap
+        const Asset a = asset(l.p[5]); bool oka = false; const qint64 amt = l.p[8].toLongLong(&oka);
+        QSqlQuery t(db); t.prepare("SELECT 1 FROM coins WHERE hash=?"); t.addBindValue(l.p[6]); t.exec();
+        if (a.id.isEmpty()) why = "unknown token";
+        else if (a.creator != l.pub) why = "only the token creator can mint it";
+        else if (a.frozen) why = "token frozen";
+        else if (!oka || amt < 1 || !isAddress(l.p[7])) why = "token issue values";
+        else if (t.next()) why = "coin id already exists";
+        else if (a.minted + amt > a.cap) why = "over the supply cap";
+        else {
+            q.prepare("INSERT INTO coins(hash,owner,amount,spent,issuer,updated,last,asset) VALUES(?,?,?,0,?,?,?,?)");
+            for (const QVariant &v : {QVariant(l.p[6]), QVariant(l.p[7]), QVariant(amt), QVariant(l.pub), QVariant(l.ts), QVariant(l.hash), QVariant(a.id)}) q.addBindValue(v);
+            applied = q.exec();
+            QSqlQuery u(db); u.prepare("UPDATE assets SET minted=minted+? WHERE id=?"); u.addBindValue(amt); u.addBindValue(a.id); u.exec();
+        }
+    } else if (l.type == "SIGNED_ASSET_FREEZE" && l.p.size() == 7) {  // the treasury freezes / unfreezes a token
+        if (!issuers.contains(l.pub)) why = "issuer not on the server's issuer list";
+        else if (asset(l.p[5]).id.isEmpty()) why = "unknown token";
+        else if (l.p[6] != "0" && l.p[6] != "1") why = "freeze values";
+        else { q.prepare("UPDATE assets SET frozen=? WHERE id=?"); q.addBindValue(l.p[6].toInt()); q.addBindValue(l.p[5]); applied = q.exec(); }
+    } else if ((l.type == "SIGNED_BALLOT" && l.p.size() == 10) || (l.type == "SIGNED_BALLOT_CLOSE" && l.p.size() == 6) || (l.type == "SIGNED_BVOTE" && l.p.size() == 8)) {
+        applied = true;          // ballot rounds (signature checked above): recorded; the Ballot tab reads the rounds live from the server
     } else why = "unknown line type";
     QSqlQuery ins(db);
     ins.prepare("INSERT OR IGNORE INTO lines(id,hash,coin,line) VALUES(?,?,?,?)");
@@ -119,11 +208,20 @@ bool OfflineLedger::loadSnapshot(Api &api, const QJsonObject &boot, QString &msg
     const QJsonObject d = QJsonDocument::fromJson(data.toUtf8()).object();
     const QJsonArray owners = d.value("owners").toArray();
     QSqlQuery q(db);
-    q.prepare("INSERT OR REPLACE INTO coins(hash,owner,amount,spent,issuer,updated,last) VALUES(?,?,?,?,?,?,?)");
+    QSqlQuery qa(db);                        // [id, creatorIdx, symbol, name, cap, minted, feeMode, feeArg, frozen, ts, lineHash]
+    qa.prepare("INSERT OR REPLACE INTO assets(id,creator,symbol,name,cap,minted,fee_mode,frozen,ts) VALUES(?,?,?,?,?,?,?,?,?)");
+    for (const QJsonValue &av : d.value("assets").toArray()) {
+        const QJsonArray a = av.toArray();
+        qa.addBindValue(a[0].toString()); qa.addBindValue(owners[a[1].toInt()].toString()); qa.addBindValue(a[2].toString()); qa.addBindValue(a[3].toString());
+        qa.addBindValue(qint64(a[4].toDouble())); qa.addBindValue(qint64(a[5].toDouble())); qa.addBindValue(a[6].toString()); qa.addBindValue(a[8].toInt()); qa.addBindValue(qint64(a[9].toDouble()));
+        qa.exec();
+    }
+    q.prepare("INSERT OR REPLACE INTO coins(hash,owner,amount,spent,issuer,updated,last,asset) VALUES(?,?,?,?,?,?,?,?)");
     for (const QJsonValue &tv : d.value("tokens").toArray()) {
-        const QJsonArray t = tv.toArray();   // [hash, ownerIdx, amount, spent, issuerIdx, ts, updated, lastHash, received]
+        const QJsonArray t = tv.toArray();   // [hash, ownerIdx, amount, spent, issuerIdx, ts, updated, lastHash, received, asset]
         q.addBindValue(t[0].toString()); q.addBindValue(owners[t[1].toInt()].toString()); q.addBindValue(qint64(t[2].toDouble()));
         q.addBindValue(t[3].toInt()); q.addBindValue(owners[t[4].toInt()].toString()); q.addBindValue(qint64(t[6].toDouble())); q.addBindValue(t[7].toString());
+        q.addBindValue(t.size() > 9 ? t[9].toString() : QString());
         q.exec();
     }
     setMeta("cursor", QString::number(qint64(c.value("line_id").toDouble())));
@@ -151,7 +249,7 @@ bool OfflineLedger::sync(Api &api, const std::function<bool(qint64, qint64)> &pr
     const qint64 cpLine = qint64(cp.value("line_id").toDouble()), cpCount = qint64(cp.value("count").toDouble());
     if (cpCount && cpCount < meta("checkpoint_count", "0").toLongLong()) { msg = "the server offers an older checkpoint than one already verified - refused"; return false; }
     if (!meta("cursor").isEmpty() && cpLine > meta("cursor").toLongLong()) {
-        QSqlQuery q(db); q.exec("DELETE FROM coins"); q.exec("DELETE FROM lines");
+        QSqlQuery q(db); q.exec("DELETE FROM coins"); q.exec("DELETE FROM lines"); q.exec("DELETE FROM assets");
         for (const char *k : {"cursor", "checkpoint", "total_lines"}) { QSqlQuery d(db); d.prepare("DELETE FROM meta WHERE k=?"); d.addBindValue(k); d.exec(); }
     }
     if (meta("cursor").isEmpty()) {                          // first download: start from the signed checkpoint
@@ -164,7 +262,9 @@ bool OfflineLedger::sync(Api &api, const std::function<bool(qint64, qint64)> &pr
     for (;;) {
         if (!progress(done, serverTotal)) { msg = QString("paused at %1 of %2 lines - press again to continue").arg(done).arg(serverTotal); return true; }
         QJsonObject r;
-        if (!api.call("pull", QJsonObject{{"since", double(cursor)}}, r)) { msg = "download stopped: " + api.lastError + " - press again to continue"; return false; }
+        QJsonObject pullBody{{"since", double(cursor)}};
+        if (!carryAll()) pullBody.insert("assets", QJsonArray::fromStringList(carried()));   // EVOTE + only the carried tokens
+        if (!api.call("pull", pullBody, r)) { msg = "download stopped: " + api.lastError + " - press again to continue"; return false; }
         const QJsonArray lines = r.value("lines").toArray();
         if (lines.isEmpty()) break;
         db.transaction();
@@ -214,9 +314,15 @@ VerifyReport OfflineLedger::verify(const QStringList &all, const QStringList &sp
         if (inThisVoucher.contains(it.coin)) { fail("DOUBLE SPEND inside this voucher - the same coin appears twice"); continue; }
         inThisVoucher << it.coin;
 
-        QSqlQuery q(db); q.prepare("SELECT owner, spent, amount, last FROM coins WHERE hash=?"); q.addBindValue(it.coin); q.exec();
+        QSqlQuery q(db); q.prepare("SELECT owner, spent, amount, last, asset FROM coins WHERE hash=?"); q.addBindValue(it.coin); q.exec();
         if (q.next()) {
             const QString owner = q.value(0).toString(), last = q.value(3).toString();
+            it.asset = q.value(4).toString();
+            if (!it.asset.isEmpty()) {
+                const Asset a = asset(it.asset); it.symbol = a.symbol;
+                if (l.type == "SIGNED_VOTE") { fail("TOKEN COIN - only EVOTE coins can vote"); continue; }
+                if (a.frozen) { fail("TOKEN FROZEN - " + a.symbol + " was frozen by the admin when the ledger was downloaded"); continue; }
+            }
             if (last == l.hash) { fail("ALREADY REDEEMED - this exact spend is already in the ledger"); continue; }
             if (q.value(1).toInt()) { fail("ALREADY SPENT - the coin was used for a vote"); continue; }
             if (owner != l.pub) { fail("NOT THE OWNER - at the time of the ledger the coin belongs to " + shortAddr(owner)); continue; }
@@ -230,9 +336,14 @@ VerifyReport OfflineLedger::verify(const QStringList &all, const QStringList &sp
             std::sort(h.begin(), h.end(), [](const Line &a, const Line &b) { return a.ts < b.ts; });
             for (const Line &x : h) {
                 if (x.type == "SIGNED_ISSUE" && x.p.size() == 8 && issuers.contains(x.pub) && owner.isEmpty()) { owner = x.p[6]; amount = x.p[7].toLongLong(); chain = true; }
+                else if (x.type == "SIGNED_ASSET_ISSUE" && x.p.size() == 9 && owner.isEmpty()) {   // a token coin: minted by its token's creator
+                    const Asset a = asset(x.p[5]);
+                    if (!a.id.isEmpty() && a.creator == x.pub) { owner = x.p[7]; amount = x.p[8].toLongLong(); chain = true; it.asset = a.id; it.symbol = a.symbol; }
+                }
                 else if (chain && x.type == "SIGNED_TRANSFER" && x.hash != l.hash && x.pub == owner && x.p.value(7).toLongLong() == amount) owner = x.p[6];
             }
             if (!chain) { fail("UNKNOWN COIN - not in your ledger copy and the voucher has no history for it (update the ledger when online)"); continue; }
+            if (!it.asset.isEmpty() && l.type == "SIGNED_VOTE") { fail("TOKEN COIN - only EVOTE coins can vote"); continue; }
             if (owner != l.pub) { fail("NOT THE OWNER according to the coin's own history"); continue; }
             if (l.type == "SIGNED_TRANSFER" && amount != it.amount) { fail("amount does not match the coin's weight"); continue; }
             it.state = VerifyItem::ValidByHistory; it.amount = amount;
@@ -250,7 +361,10 @@ VerifyReport OfflineLedger::verify(const QStringList &all, const QStringList &sp
             QSqlQuery ins(db); ins.prepare("INSERT OR IGNORE INTO seen(coin,line_hash,recipient,ts) VALUES(?,?,?,?)");
             ins.addBindValue(it.coin); ins.addBindValue(l.hash); ins.addBindValue(it.kind == "vote" ? QString("vote: ") + it.option : it.to); ins.addBindValue(now); ins.exec();
         }
-        if (it.state == VerifyItem::Valid || it.state == VerifyItem::ValidByHistory) rep.validWeightTo[it.kind == "vote" ? "vote: " + it.option : it.to] += it.amount;
+        if (it.state == VerifyItem::Valid || it.state == VerifyItem::ValidByHistory) {
+            if (it.asset.isEmpty()) rep.validWeightTo[it.kind == "vote" ? "vote: " + it.option : it.to] += it.amount;
+            else rep.validTokensTo[it.symbol + "|" + it.to] += it.amount;      // never counted as EVOTE weight
+        }
         rep.items << it;
     }
     return rep;

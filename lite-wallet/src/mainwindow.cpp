@@ -3,6 +3,7 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDateTime>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -36,8 +37,10 @@ MainWindow::MainWindow(const QString &dir, QWidget *parent) : QMainWindow(parent
     tabs = new QTabWidget;
     tabs->addTab(buildWalletTab(), "Wallet");
     tabs->addTab(buildCoinsTab(), "Coins && Send");
+    tabs->addTab(buildTokensTab(), "Tokens");
     tabs->addTab(buildBallotTab(), "Ballot");
     tabs->addTab(buildLedgerTab(), "Offline ledger && Verify");
+    tabs->addTab(buildQrTab(), "QR codes");
     setCentralWidget(tabs);
     updateLedgerLabel();
 }
@@ -83,6 +86,7 @@ void MainWindow::setServerUrl(const QString &url) { serverEdit->setText(url); QS
 bool MainWindow::openWalletJson(const QByteArray &json, const QString &pass) {
     try {
         const WalletInfo w = walletDecrypt(QJsonDocument::fromJson(json).object(), pass);
+        walletFile = QJsonDocument::fromJson(json).toJson(QJsonDocument::Compact);
         key = w.key; label = w.label; addrEdit->setText(key.id); addrEdit->setCursorPosition(0); addrEdit->setToolTip(shortAddr(key.id));
         addr2 = w.addr2; e2Edit->setText(addr2); e2Edit->setCursorPosition(0); e2Row->setVisible(!addr2.isEmpty());
         walletStatus->setText(QString("Unlocked \"%1\" (wallet file v%2).%3").arg(label).arg(w.version)
@@ -96,6 +100,7 @@ bool MainWindow::openWalletJson(const QByteArray &json, const QString &pass) {
 QByteArray MainWindow::createWallet(const QString &lbl, const QString &pass) {
     const Key k = generateKey();
     const QByteArray file = QJsonDocument(walletEncrypt(k, pass, lbl)).toJson();
+    walletFile = QJsonDocument::fromJson(file).toJson(QJsonDocument::Compact);
     key = k; label = lbl; addrEdit->setText(key.id); addrEdit->setCursorPosition(0); addr2.clear(); e2Edit->clear(); e2Row->hide();
     walletStatus->setText(QString("New wallet \"%1\" created and saved (v3). Keep a backup of the file - there is no other copy of the key.").arg(lbl));
     coins.clear(); showCoins("");
@@ -299,7 +304,64 @@ QWidget *MainWindow::buildBallotTab() {
     connect(vv, &QPushButton::clicked, this, &MainWindow::onSaveVoteVoucher);
     acts->addWidget(sub); acts->addWidget(vv); acts->addStretch(); v->addLayout(acts);
     ballotLog = new QPlainTextEdit; ballotLog->setReadOnly(true); v->addWidget(ballotLog, 1);
+    auto *rb = new QGroupBox("Ballot rounds - votes that don't spend your coins"); auto *rv = new QVBoxLayout(rb);
+    auto *rr = new QHBoxLayout; auto *rl = new QPushButton("Load rounds"); roundCombo = new QComboBox; roundCombo->setMinimumWidth(380);
+    connect(rl, &QPushButton::clicked, this, [this] { loadRounds(); });
+    connect(roundCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) { chooseRound(i); });
+    rr->addWidget(rl); rr->addWidget(roundCombo, 1); rv->addLayout(rr);
+    roundInfo = new QLabel("Load the rounds from the server."); roundInfo->setWordWrap(true); rv->addWidget(roundInfo);
+    auto *ro = new QHBoxLayout; roundOpt = new QComboBox; auto *go = new QPushButton("Vote with all my eligible coins");
+    connect(go, &QPushButton::clicked, this, [this] { voteRound(roundOpt->currentText()); });
+    ro->addWidget(new QLabel("Answer")); ro->addWidget(roundOpt, 1); ro->addWidget(go); rv->addLayout(ro);
+    rv->addWidget(note("Every coin counts once per round and stays yours - a new round lets the same coins vote again. EVOTE rounds take EVOTE coins; a token's rounds take only that token's coins."));
+    roundLog = new QPlainTextEdit; roundLog->setReadOnly(true); roundLog->setMaximumHeight(90); rv->addWidget(roundLog);
+    v->addWidget(rb);
     return w;
+}
+bool MainWindow::loadRounds() {
+    Api api(serverUrl()); QJsonObject r;
+    if (!api.call("ballots", key.valid() ? QJsonObject{{"pub", key.id}} : QJsonObject{}, r)) { roundInfo->setText("Could not load the rounds: " + api.lastError); return false; }
+    rounds.clear(); for (const QJsonValue &b : r.value("ballots").toArray()) rounds << b.toObject();
+    const QSignalBlocker blk(roundCombo); roundCombo->clear();
+    for (const QJsonObject &b : rounds) roundCombo->addItem(QString("[%1] %2 - %3").arg(b.value("closed").toBool() ? "closed" : "open", b.value("symbol").toString(), b.value("question").toString()));
+    if (rounds.isEmpty()) { roundInfo->setText("No ballot rounds on this server yet."); roundOpt->clear(); return true; }
+    chooseRound(0); return true;
+}
+static QVector<QPair<QString, qint64>> roundEligible(const QString &url, const QString &me, const QJsonObject &b) {   // (coin, weight) of mine that can still vote
+    QVector<QPair<QString, qint64>> out; Api api(url); QJsonObject r;
+    if (!api.call("balance", QJsonObject{{"pub", me}}, r)) return out;
+    QSet<QString> done; for (const QJsonValue &c : b.value("my_coins").toArray()) done << c.toString();
+    QJsonArray coins;
+    if (b.value("asset").isNull() || b.value("asset").toString().isEmpty()) coins = r.value("coins").toArray();
+    else for (const QJsonValue &t : r.value("tokens").toArray()) if (t.toObject().value("id").toString() == b.value("asset").toString()) coins = t.toObject().value("coins").toArray();
+    for (const QJsonValue &c : coins) { const QString h = c.toObject().value("hash").toString(); if (!done.contains(h)) out << qMakePair(h, qint64(c.toObject().value("amount").toDouble())); }
+    return out;
+}
+void MainWindow::chooseRound(int i) {
+    if (i < 0 || i >= rounds.size()) return;
+    const QJsonObject b = rounds[i]; const QJsonObject tally = b.value("tally").toObject();
+    QStringList lines; for (const QJsonValue &o : b.value("options").toArray()) lines << QString("%1: %2").arg(o.toString()).arg(qint64(tally.value(o.toString()).toDouble()));
+    const auto mine = key.valid() ? roundEligible(serverUrl(), key.id, b) : QVector<QPair<QString, qint64>>();
+    qint64 w = 0; for (const auto &c : mine) w += c.second;
+    roundInfo->setText(b.value("question").toString() + "\n" + lines.join("  |  ") + QString("\n%1 voter(s), %2 %3 counted. ").arg(b.value("voters").toInt()).arg(qint64(b.value("weight").toDouble())).arg(b.value("symbol").toString())
+        + (b.value("closed").toBool() ? "This round is closed." : !key.valid() ? "Open your wallet to vote." : mine.isEmpty() ? "None of your coins can vote here (already voted, or no " + b.value("symbol").toString() + " coins)." : QString("%1 of your coin(s) can vote: %2 weight.").arg(mine.size()).arg(w)));
+    roundOpt->clear(); for (const QJsonValue &o : b.value("options").toArray()) roundOpt->addItem(o.toString());
+}
+int MainWindow::voteRound(const QString &option) {
+    const int i = roundCombo->currentIndex(); if (i < 0 || i >= rounds.size()) return 0;
+    if (!needKey(roundLog)) return 0;
+    const QJsonObject b = rounds[i];
+    if (b.value("closed").toBool()) { roundLog->appendPlainText("This round is closed."); return 0; }
+    const auto mine = roundEligible(serverUrl(), key.id, b);
+    if (mine.isEmpty()) { roundLog->appendPlainText("None of your coins can vote in this round."); return 0; }
+    QJsonArray lines; for (const auto &c : mine) lines << makeLine(key, "SIGNED_BVOTE", {b.value("id").toString(), QString::fromLatin1(option.toUtf8().toBase64()), c.first});
+    Api api(serverUrl()); QJsonObject r;
+    if (!api.call("push", QJsonObject{{"lines", lines}}, r)) { roundLog->appendPlainText("Server: " + api.lastError); return 0; }
+    const int ok = r.value("accepted").toArray().size(); const QJsonArray rej = r.value("rejected").toArray();
+    roundLog->appendPlainText(QString("%1 vote(s) for \"%2\" counted%3. Your coins are not spent.").arg(ok).arg(option).arg(rej.isEmpty() ? QString() : " - refused: " + rej.first().toObject().value("err").toString()));
+    const QString id = b.value("id").toString(); loadRounds();
+    for (int k = 0; k < rounds.size(); k++) if (rounds[k].value("id").toString() == id) { roundCombo->setCurrentIndex(k); chooseRound(k); }
+    return ok;
 }
 bool MainWindow::loadBallot() {
     Api api(serverUrl()); QJsonObject r; QString from = "the server";
@@ -409,7 +471,7 @@ void MainWindow::verifyText(const QString &text) {
         verifyTable->setItem(i, 0, r);
         verifyTable->setItem(i, 1, new QTableWidgetItem(it.kind == "vote" ? "vote: " + it.option : "to " + shortAddr(it.to)));
         verifyTable->setItem(i, 2, new QTableWidgetItem(shortId(it.coin, 8)));
-        verifyTable->setItem(i, 3, new QTableWidgetItem(it.amount ? QString::number(it.amount) : "-"));
+        verifyTable->setItem(i, 3, new QTableWidgetItem(it.amount ? QString::number(it.amount) + (it.symbol.isEmpty() ? QString() : " " + it.symbol) : "-"));
         auto *d = new QTableWidgetItem(it.message); d->setToolTip(it.message);
         verifyTable->setItem(i, 4, d);
     }
@@ -419,6 +481,8 @@ void MainWindow::verifyText(const QString &text) {
     QStringList sum;
     for (auto it = rep.validWeightTo.constBegin(); it != rep.validWeightTo.constEnd(); ++it)
         sum << QString("%1 weight %2").arg(it.value()).arg(it.key().startsWith("vote:") ? "for " + it.key().mid(6) : "to " + shortAddr(it.key()));
+    for (auto it = rep.validTokensTo.constBegin(); it != rep.validTokensTo.constEnd(); ++it)     // token units, never EVOTE weight
+        sum << QString("%1 %2 to %3").arg(it.value()).arg(it.key().section('|', 0, 0)).arg(shortAddr(it.key().section('|', 1)));
     verifySummary->setText((sum.isEmpty() ? QString("Nothing in this voucher checks out.") : "Checks out: " + sum.join(", ") + ".") + "\n" + rep.ledgerAge);
     updateLedgerLabel();
 }
@@ -426,4 +490,141 @@ void MainWindow::clearMeet() { ledger->clearSeen(); updateLedgerLabel(); }
 void MainWindow::onLoadVoucherFile() {
     const QString f = QFileDialog::getOpenFileName(this, "Voucher", QString(), "Vouchers (*.json *.txt)"); if (f.isEmpty()) return;
     QFile x(f); x.open(QIODevice::ReadOnly); voucherInput->setPlainText(QString::fromUtf8(x.readAll()));
+}
+
+// ---------------------------------------------------------------- user tokens
+static evote::Asset assetFromJson(const QJsonObject &o) {
+    evote::Asset a; a.id = o.value("id").toString(); a.symbol = o.value("symbol").toString(); a.name = o.value("name").toString();
+    a.creator = o.value("creator").toString(); a.cap = qint64(o.value("cap").toDouble()); a.minted = qint64(o.value("minted").toDouble());
+    a.feeMode = o.value("fee_mode").toString(); a.frozen = o.value("frozen").toBool(); a.ts = qint64(o.value("ts").toDouble());
+    return a;
+}
+QWidget *MainWindow::buildTokensTab() {
+    auto *w = new QWidget; auto *v = new QVBoxLayout(w);
+    auto *src = new QHBoxLayout;
+    auto *b1 = new QPushButton("Refresh from server"), *b2 = new QPushButton("Use offline ledger");
+    connect(b1, &QPushButton::clicked, this, [this] { refreshTokens(); });
+    connect(b2, &QPushButton::clicked, this, [this] { useOfflineLedgerTokens(); });
+    src->addWidget(b1); src->addWidget(b2); src->addStretch(); v->addLayout(src);
+    v->addWidget(new QLabel("<b>My tokens</b> - user tokens on the shared ledger. They move with this wallet but are never EVOTE weight and can't vote."));
+    tokenTable = new QTableWidget(0, 4); tokenTable->setObjectName("tokenTable");
+    tokenTable->setHorizontalHeaderLabels({"Token", "Name", "Balance", "Coins"});
+    tokenTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch); tokenTable->verticalHeader()->hide();
+    tokenTable->setEditTriggers(QAbstractItemView::NoEditTriggers); tokenTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tokenTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    v->addWidget(tokenTable, 1);
+    tokensStatus = new QLabel("Open a wallet, then refresh."); tokensStatus->setWordWrap(true); v->addWidget(tokensStatus);
+    auto *send = new QFormLayout; tokTo = new QLineEdit; tokTo->setPlaceholderText("recipient address"); tokAmount = new QSpinBox; tokAmount->setRange(1, 1000000000);
+    send->addRow("Send selected token to", tokTo); send->addRow("Amount", tokAmount); v->addLayout(send);
+    auto *sb = new QPushButton("Send (picks whole coins that add up exactly)");
+    connect(sb, &QPushButton::clicked, this, [this] {
+        const int row = tokenTable->currentRow();
+        if (row < 0 || row >= myTokens.size()) { tokenLog->appendPlainText("Select one of your tokens in the table first."); return; }
+        sendTokens(myTokens[row].id, tokAmount->value(), tokTo->text().trimmed());
+    });
+    v->addWidget(sb);
+    auto *carryBox = new QGroupBox("Tokens this wallet carries in its offline ledger");
+    auto *cv = new QVBoxLayout(carryBox);
+    carryAllRb = new QRadioButton("All tokens"); carrySomeRb = new QRadioButton("Only the ticked tokens (smaller download - EVOTE is always included)");
+    cv->addWidget(carryAllRb); cv->addWidget(carrySomeRb);
+    carryTable = new QTableWidget(0, 3); carryTable->setObjectName("carryTable"); carryTable->setHorizontalHeaderLabels({"", "Token", "Supply"});
+    carryTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch); carryTable->verticalHeader()->hide();
+    carryTable->setEditTriggers(QAbstractItemView::NoEditTriggers); carryTable->setMaximumHeight(150);
+    cv->addWidget(carryTable);
+    auto *ab = new QPushButton("Apply (the offline ledger rebuilds on the next download)");
+    connect(ab, &QPushButton::clicked, this, [this] {
+        QStringList ids; for (int i = 0; i < carryTable->rowCount() && i < tokenList.size(); i++) if (carryTable->item(i, 0)->checkState() == Qt::Checked) ids << tokenList[i].id;
+        applyCarry(carryAllRb->isChecked(), ids);
+    });
+    cv->addWidget(ab);
+    v->addWidget(carryBox);
+    tokenLog = new QPlainTextEdit; tokenLog->setReadOnly(true); tokenLog->setMaximumHeight(110); v->addWidget(tokenLog);
+    (ledger->carryAll() ? carryAllRb : carrySomeRb)->setChecked(true);
+    return w;
+}
+void MainWindow::showTokens(const QString &source) {
+    const int n = myTokens.size() + e2Tokens.size();
+    tokenTable->setRowCount(n);
+    for (int i = 0; i < n; i++) {
+        const bool e2 = i >= myTokens.size(); const evote::TokenBalance &b = e2 ? e2Tokens[i - myTokens.size()] : myTokens[i];
+        tokenTable->setItem(i, 0, new QTableWidgetItem(b.symbol + (b.frozen ? " (frozen)" : "")));
+        tokenTable->setItem(i, 1, new QTableWidgetItem(b.name + (e2 ? "  - at your E2 address (move it with the website)" : "")));
+        tokenTable->setItem(i, 2, new QTableWidgetItem(QString::number(b.amount)));
+        tokenTable->setItem(i, 3, new QTableWidgetItem(QString::number(b.coins.size())));
+    }
+    if (!myTokens.isEmpty() && tokenTable->currentRow() < 0) tokenTable->selectRow(0);
+    tokensStatus->setText(QString("%1 token(s) at your address%2 - from %3.").arg(myTokens.size())
+        .arg(e2Tokens.isEmpty() ? QString() : QString(", %1 at your E2 address").arg(e2Tokens.size())).arg(source));
+    showCarryList();
+}
+void MainWindow::showCarryList() {
+    const QStringList carried = ledger->carried();
+    carryTable->setRowCount(tokenList.size());
+    for (int i = 0; i < tokenList.size(); i++) {
+        auto *c = new QTableWidgetItem; c->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
+        c->setCheckState(carried.contains(tokenList[i].id) ? Qt::Checked : Qt::Unchecked); carryTable->setItem(i, 0, c);
+        carryTable->setItem(i, 1, new QTableWidgetItem(tokenList[i].symbol + " - " + tokenList[i].name));
+        carryTable->setItem(i, 2, new QTableWidgetItem(QString("%1 / %2").arg(tokenList[i].minted).arg(tokenList[i].cap)));
+    }
+    carryTable->resizeColumnToContents(0); carryTable->resizeColumnToContents(2);
+}
+static QVector<evote::TokenBalance> tokensFromBalance(const QJsonObject &r, const QString &owner, const QVector<evote::Asset> &list) {
+    QVector<evote::TokenBalance> out;
+    for (const QJsonValue &tv : r.value("tokens").toArray()) {
+        const QJsonObject t = tv.toObject(); evote::TokenBalance b;
+        b.id = t.value("id").toString(); b.symbol = t.value("symbol").toString(); b.amount = qint64(t.value("amount").toDouble());
+        for (const evote::Asset &a : list) if (a.id == b.id) { b.name = a.name; b.frozen = a.frozen; }
+        for (const QJsonValue &cv : t.value("coins").toArray()) { evote::Coin c; c.hash = cv.toObject().value("hash").toString(); c.amount = qint64(cv.toObject().value("amount").toDouble()); c.owner = owner; b.coins << c; }
+        out << b;
+    }
+    return out;
+}
+bool MainWindow::refreshTokens() {
+    if (!needKey(tokenLog)) return false;
+    Api api(serverUrl()); QJsonObject reg, r;
+    if (!api.call("assets", {}, reg)) { tokensStatus->setText("Server: " + api.lastError + " (offline? use the offline ledger)"); return false; }
+    tokenList.clear(); for (const QJsonValue &v : reg.value("tokens").toArray()) tokenList << assetFromJson(v.toObject());
+    std::sort(tokenList.begin(), tokenList.end(), [](const evote::Asset &a, const evote::Asset &b) { return a.symbol < b.symbol; });
+    if (!api.call("balance", QJsonObject{{"pub", key.id}}, r)) { tokensStatus->setText("Server: " + api.lastError); return false; }
+    myTokens = tokensFromBalance(r, key.id, tokenList);
+    e2Tokens.clear();
+    if (!addr2.isEmpty()) { QJsonObject r2; if (api.call("balance", QJsonObject{{"pub", addr2}}, r2)) e2Tokens = tokensFromBalance(r2, addr2, tokenList); }
+    showTokens("the server");
+    return true;
+}
+bool MainWindow::useOfflineLedgerTokens() {
+    if (!needKey(tokenLog)) return false;
+    if (!ledger->syncedAt().isValid()) { tokensStatus->setText("No offline ledger yet - download it on the last tab while online."); return false; }
+    tokenList = ledger->assets(); myTokens = ledger->tokensOf(key.id);
+    e2Tokens = addr2.isEmpty() ? QVector<evote::TokenBalance>() : ledger->tokensOf(addr2);
+    showTokens("the offline ledger (" + ledger->syncedAt().toString("yyyy-MM-dd HH:mm") + (ledger->carryAll() ? QString() : ", carried tokens only") + ")");
+    return true;
+}
+QStringList MainWindow::sendTokens(const QString &tokenId, qint64 amount, const QString &to) {
+    if (!needKey(tokenLog)) return {};
+    const evote::TokenBalance *b = nullptr; for (const evote::TokenBalance &x : myTokens) if (x.id == tokenId) b = &x;
+    if (!b) { tokenLog->appendPlainText("You hold none of that token at your address."); return {}; }
+    if (b->frozen) { tokenLog->appendPlainText(b->symbol + " is frozen by the admin - it can't be sent right now."); return {}; }
+    if (!isAddress(to)) { tokenLog->appendPlainText("Recipient is not a valid EVOTE address (key id or E2 address)."); return {}; }
+    if (to == key.id) { tokenLog->appendPlainText("That is your own address."); return {}; }
+    QVector<qint64> a; for (const evote::Coin &c : b->coins) a << c.amount;
+    qint64 lo = 0, hi = 0; const QVector<int> pick = pickByWeight(a, amount, &lo, &hi);
+    if (pick.isEmpty()) { tokenLog->appendPlainText(QString("No set of your %1 coins adds up to exactly %2 (coins can't be split). Closest: %3%4")
+        .arg(b->symbol).arg(amount).arg(lo ? QString::number(lo) : "-").arg(hi ? QString(" or %1").arg(hi) : "")); return {}; }
+    QStringList lines; for (int i : pick) lines << makeTransfer(key, b->coins[i].hash, to, b->coins[i].amount, 24);
+    Api api(serverUrl()); QJsonObject r;
+    if (!api.call("push", QJsonObject{{"lines", QJsonArray::fromStringList(lines)}}, r)) { tokenLog->appendPlainText("Server: " + api.lastError + " - nothing was sent."); return lines; }
+    QSet<QString> acc; for (const QJsonValue &v : r.value("accepted").toArray()) acc << v.toString();
+    int ok = 0; for (const QString &l : lines) if (acc.contains(sha256Hex(l.toUtf8()))) ok++;
+    QString why; for (const QJsonValue &v : r.value("rejected").toArray()) why = v.toObject().value("err").toString();
+    tokenLog->appendPlainText(ok == lines.size() ? QString("Sent %1 %2 (%3 coin(s)) to %4.").arg(amount).arg(b->symbol).arg(ok).arg(shortAddr(to))
+                                                 : QString("Only %1 of %2 coin(s) were accepted: %3").arg(ok).arg(lines.size()).arg(why));
+    refreshTokens();
+    return lines;
+}
+void MainWindow::applyCarry(bool all, const QStringList &ids) {
+    ledger->setCarry(all, ids);
+    (all ? carryAllRb : carrySomeRb)->setChecked(true);
+    showCarryList(); updateLedgerLabel();
+    tokenLog->appendPlainText(all ? QString("The offline ledger carries all tokens.") : QString("The offline ledger carries EVOTE + %1 token(s). Press \"Download / update ledger\" to rebuild it.").arg(ids.size()));
 }

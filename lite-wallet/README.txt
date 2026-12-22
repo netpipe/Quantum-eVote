@@ -75,20 +75,59 @@ Data is stored in the normal per-user app folder:
   macOS: ~/Library/Application Support/EVOTE/EVOTE Lite Wallet
 
 
+QR CODES TAB
+------------
+Show as a QR code (Make QR / Save PNG):
+  - My address: to receive coins (152 bytes, a small version-8 code).
+  - My E2 address (v4 wallets).
+  - Voucher: the ticked coins to the recipient on the Coins tab. One coin keeps its history (the receiver can
+    check it fully offline, version 33). More coins carry just the signed lines (2 coins = version 26), which
+    the receiver checks with the server or a downloaded ledger copy. If the coins don't fit in one code it
+    says how many do - tick fewer and make a second QR for the rest. Give a voucher once.
+  - My wallet file: the ENCRYPTED file exactly as it is (v3 ~800 bytes = version 23; v4 files keep their
+    post-quantum part). Whoever scans it still needs the passphrase.
+  The size line shows bytes, version and error correction (M, or L only when M is too small); above
+  version 25 it reminds you to print it at least 8 cm wide.
+Read a QR code: from an image file (photo / scan / screenshot) or from the clipboard.
+  - an address fills in the recipient on the Coins and Tokens tabs;
+  - a voucher goes to the Verify tab and is checked;
+  - a wallet file asks for its passphrase ("Open the scanned wallet"), or opens right away if the
+    passphrase is already typed on the Wallet tab;
+  - anything else is shown and copied to the clipboard.
+Make a wallet for a friend: name + passphrase -> saves their wallet file plus a printable A4 page (PDF and
+  PNG) with the wallet QR and their address QR. The passphrase is NOT on the page (give it separately).
+  Their address becomes the recipient so you can send them coins right away; your own wallet stays open.
+  (No webcam reading: Qt 5.12 needs the extra Multimedia module for that - take a photo or screenshot.)
+
+QR decoder: the same decoder as the standalone qrdecoder tool, with a fix found while testing this
+  (it only tried one guess for the three corner squares, and data patterns sometimes fooled it - about 1 in
+  8 clean codes around version 18-24 failed; now it tries the corners and ranked guesses, re-measures the
+  squares, and gives up after 4 seconds instead of freezing). It is also much faster: 0.07 s for a wallet
+  code, 0.3 s for the largest code (it was 0.6 s and 11 s).
+
 FILES
 -----
   evote-lite.pro       the app
   src/core.*           Ed25519 keys/signing (OpenSSL), wallet file v2/v3, line format, vouchers, API
   src/ledger.*         offline ledger (SQLite): chunked download, verification, meet list
   src/mainwindow.*     the GUI
+  src/qrtab.cpp        the QR codes tab
+  src/qr/              QR decoder (qrdecode.*), Nayuki QR generator (QrCode.*, MIT), qr.pri
   tests/tests.pro      core tests          ./evote-lite-tests <url> <admin token> <fixtures> <work dir> [2nd server url]
   tests/guitest.pro    drives the real window through every flow (QT_QPA_PLATFORM=offscreen)
+  tests/guiqr.pro      the QR tab: every QR made is read back by the decoder  ./evote-gui-qr <url> <admin token> <work dir>
   screenshots/         from the GUI test run
 
 
 TESTS RUN (against a local copy of the latest index.php)
 ---------------------------------------------------------
-Core: 38/38. GUI: 24/24. Highlights:
+Core: 38/38. GUI: 25/25. Tokens GUI: 10/10. Tokens: 16/16. QR GUI: 29/29 (twice). Latest run 22-Dec against part11.
+QR highlights: every QR the app makes is read back by its own decoder - address, the encrypted wallet (wrong
+passphrase refused, right one opens the same address), a photo-like picture (rotated, scaled, grey paper),
+a 1-coin voucher with history, a 2-coin voucher whose lines the website then accepts, "41 coins don't fit"
+with a suggestion that really fits, the friend's printable page (both codes, also after printing the PDF to
+an image at 150 dpi) and the friend opening it with the passphrase.
+Highlights:
   - Opens wallet files made by the website (v2 + v3). The website opens wallets made by the app.
   - Server accepts transfers and votes signed by the app. Balance API matches.
   - Voucher made by the app is redeemed by the server's voucher API (the same call the dice site and

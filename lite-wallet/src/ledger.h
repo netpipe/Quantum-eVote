@@ -14,14 +14,21 @@ struct VerifyItem {
     State state = Invalid;
     QString kind;          // transfer / vote
     QString coin, from, to, option;
+    QString asset, symbol; // a user-token coin: its token (empty = EVOTE)
     qint64 amount = 0;
     QString message;       // human readable result
 };
 struct VerifyReport {
     QVector<VerifyItem> items;
-    QMap<QString, qint64> validWeightTo;   // recipient -> weight that checks out
+    QMap<QString, qint64> validWeightTo;   // recipient -> EVOTE weight that checks out (token coins never count here)
+    QMap<QString, qint64> validTokensTo;   // "SYMBOL|recipient" -> token units that check out
     QString ledgerAge;                      // "Ledger as of ..."
 };
+
+/* A user token on the shared ledger (SIGNED_ASSET). Token coins move with the same wallet as EVOTE but
+   never count as EVOTE weight and can't vote. */
+struct Asset { QString id, creator, symbol, name, feeMode; qint64 cap = 0, minted = 0, ts = 0; bool frozen = false; };
+struct TokenBalance { QString id, symbol, name; qint64 amount = 0; QVector<Coin> coins; bool frozen = false; };
 
 class OfflineLedger {
 public:
@@ -38,7 +45,16 @@ public:
     QDateTime syncedAt() const;
     QString ageText() const;
     QJsonObject ballot() const;
-    QVector<Coin> coinsOf(const QString &owner) const;
+    QVector<Coin> coinsOf(const QString &owner) const;          // EVOTE coins only
+    QVector<TokenBalance> tokensOf(const QString &owner) const; // user-token coins, per token (carried tokens only)
+    QVector<Asset> assets() const;                              // tokens known to this copy
+    Asset asset(const QString &id) const;
+    // Which tokens this copy downloads: all, or only the listed ones (EVOTE lines always). A change
+    // rebuilds the copy from the signed checkpoint on the next sync.
+    bool carryAll() const { return meta("carry", "all") == "all"; }
+    QStringList carried() const;
+    void setCarry(bool all, const QStringList &ids);
+    bool isCarried(const QString &id) const { return carryAll() || carried().contains(id); }
     QStringList historyOf(const QString &coin) const;   // lines held locally for a coin
 
     VerifyReport verify(const QStringList &all, const QStringList &spends, bool remember);
