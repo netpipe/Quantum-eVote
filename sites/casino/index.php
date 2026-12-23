@@ -17,6 +17,9 @@ const CASINO_GAMES = [   // file => [name, icon, one line]
     'blackjack' => ['Blackjack',     '🃏', 'Beat the dealer to 21'],
     'minesweep' => ['Minesweeper',   '💣', 'Find the gems, cash out before a mine'],
     'rocket'    => ['Rocket',        '🚀', 'Cash out before it crashes'],
+    'roulette'  => ['Roulette',      '🎡', 'The Brass Wheel: bet the board, spin'],
+    'lotto'     => ['Lottery',       '🎟️', 'Buy tickets, everyone shares the draw'],
+    'racing'    => ['Horse Racing',  '🏇', 'The Brass Derby: back a horse, wind it up'],
 ];
 $mode = eg_mode();
 $player = eg_player(true);

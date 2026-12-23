@@ -233,11 +233,11 @@ function eg_player(bool $create = false): ?array {
     }
     $id = eg_player_id($key);
     $q = eg_db()->prepare('SELECT * FROM eg_players WHERE id=?'); $q->execute([$id]);
-    $p = $q->fetch(PDO::FETCH_ASSOC);
+    $p = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();   // SQLite WAL: a read left open makes the next write fail at once ("database is locked")
     if (!$p && $create) {
         eg_db()->prepare('INSERT OR IGNORE INTO eg_players(id,practice,server_seed,client_seed,created,updated) VALUES(?,?,?,?,?,?)')
             ->execute([$id, EG_PRACTICE ? EG_PRACTICE_START * EG_CHIP_M : 0, eg_new_seed(), bin2hex(random_bytes(8)), time(), time()]);
-        $q->execute([$id]); $p = $q->fetch(PDO::FETCH_ASSOC);
+        $q->execute([$id]); $p = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
     }
     if ($p && (int)$p['seen'] < time() - 300) {             // last activity, for EG_RETURN_IDLE_DAYS
         eg_db()->prepare('UPDATE eg_players SET seen=? WHERE id=?')->execute([time(), $id]);
@@ -542,7 +542,8 @@ function eg_api(string $action): void {
             $k = strtolower(trim((string)($in['key'] ?? '')));
             if (!preg_match('/^[0-9a-f]{40}$/', $k)) eg_fail('a recovery key is 40 letters/digits (0-9, a-f)');
             $q = eg_db()->prepare('SELECT 1 FROM eg_players WHERE id=?'); $q->execute([eg_player_id($k)]);
-            if (!$q->fetchColumn()) eg_fail('no player with that key on this site');
+            $found = $q->fetchColumn(); $q->closeCursor();
+            if (!$found) eg_fail('no player with that key on this site');
             eg_set_key_cookie($k);
             eg_out(['ok' => true, 'player' => eg_player_view(eg_player())]);
         }

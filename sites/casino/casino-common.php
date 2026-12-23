@@ -41,13 +41,24 @@ SQL);
 }
 /* worst case of games in progress (real EVOTE) = owed to players until they end */
 eg_add_liability(fn() => (int)cg_db()->query("SELECT COALESCE(SUM(max_payout),0) FROM cg_open WHERE mode='real'")->fetchColumn());
+/* the mini-casino's lotto pots and racing bets are owed to players until the draw / race - counted on EVERY page of the
+   casino (the lobby and the other games too), so the admin can never withdraw them from anywhere */
+function cg_table_exists(string $t): bool {
+    $q = eg_db()->prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"); $q->execute([$t]);
+    $r = (bool)$q->fetchColumn(); $q->closeCursor(); return $r;
+}
+eg_add_liability(fn() => cg_table_exists('lotto_draws')
+    ? (int)eg_db()->query("SELECT COALESCE(SUM(pot),0) FROM lotto_draws WHERE status='active' AND mode='real'")->fetchColumn() : 0);
+eg_add_liability(fn() => cg_table_exists('ra_bets') && cg_table_exists('ra_races')
+    ? (int)eg_db()->query("SELECT COALESCE(SUM(b.amount),0) FROM ra_bets b JOIN ra_races r ON r.id = b.race_id WHERE r.mode = 'real' AND r.status != 'finished'")->fetchColumn() * EG_CHIP_M : 0);
 
 /* the player's seed is revealed when it is rotated - not allowed in the middle of a game (it would show the cards) */
 if (($_GET['eg'] ?? '') === 'seed') {
     $p0 = eg_player();
     if ($p0) {
         $q = cg_db()->prepare('SELECT 1 FROM cg_open WHERE player=?'); $q->execute([$p0['id']]);
-        if ($q->fetchColumn()) eg_fail('finish the game in progress first - changing the seed now would reveal it');
+        $open = $q->fetchColumn(); $q->closeCursor(); unset($q);   // file-level: don't keep this read open while the seed is rotated
+        if ($open) eg_fail('finish the game in progress first - changing the seed now would reveal it');
     }
 }
 eg_route();                                   // wallet API (?eg=...) and admin page (?admin)
@@ -64,7 +75,7 @@ function cg_fmt(int $m): string { return number_format($m / EG_CHIP_M, 2, '.', '
 /* ---------------- players ---------------- */
 function cg_name(string $player): string {
     $q = cg_db()->prepare('SELECT name FROM cg_names WHERE player=?'); $q->execute([$player]);
-    $n = $q->fetchColumn();
+    $n = $q->fetchColumn(); $q->closeCursor();   // close the read before writing (SQLite WAL: else "database is locked")
     if ($n !== false) return (string)$n;
     $adj = ['Lucky', 'Sneaky', 'Brave', 'Happy', 'Sleepy', 'Crypto', 'Moon', 'Diamond', 'Neon', 'Cyber'];
     $noun = ['Tiger', 'Panda', 'Fox', 'Eagle', 'Wolf', 'Ape', 'Whale', 'Shark', 'Falcon', 'Lion'];
