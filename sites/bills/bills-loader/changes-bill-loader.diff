@@ -1,0 +1,644 @@
+--- index.php (voucher sheets version)	2026-12-23 01:46:40.499602098 +0000
++++ index.php	2026-12-23 02:27:31.038894922 +0000
+@@ -65,7 +65,8 @@
+         foreach (['ALTER TABLE bill_batches ADD COLUMN expires INTEGER NOT NULL DEFAULT 0',   // valid-until (0 = never)
+                   'ALTER TABLE bills ADD COLUMN faucet INTEGER NOT NULL DEFAULT 0',          // faucet reward this bill carries
+                   'ALTER TABLE bills ADD COLUMN paid INTEGER NOT NULL DEFAULT 0',            // what its redeemer got
+-                  "ALTER TABLE bill_batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'site'"] as $sql) {   // site | wallet
++                  "ALTER TABLE bill_batches ADD COLUMN kind TEXT NOT NULL DEFAULT 'site'",   // site | wallet
++                  'ALTER TABLE bills ADD COLUMN sec INTEGER NOT NULL DEFAULT 0'] as $sql) {   // 1 = printed with the 2 security codes
+             try { $db->exec($sql); } catch (Throwable $e) { /* already there */ }
+         }
+         // cold wallet bills: real coins at the bill's own address. Only the address is kept here, never the key.
+@@ -81,6 +82,12 @@
+         $db->exec("CREATE TABLE IF NOT EXISTS vbills (serial TEXT PRIMARY KEY, lhash TEXT UNIQUE NOT NULL, player TEXT NOT NULL, signer TEXT NOT NULL,
+                    lines TEXT NOT NULL, amount INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                    redeemed_by TEXT, redeemed_at INTEGER);");
++        // bill loader: Load pages (each shows a rotating code) and the loads made with them
++        $db->exec("CREATE TABLE IF NOT EXISTS bill_lpages (sid TEXT PRIMARY KEY, player TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL);
++                   CREATE TABLE IF NOT EXISTS bill_loads (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, sid TEXT NOT NULL, player TEXT NOT NULL,
++                     serial TEXT NOT NULL, amount INTEGER NOT NULL, bonus INTEGER NOT NULL, status TEXT NOT NULL, flags TEXT NOT NULL DEFAULT '', msg TEXT NOT NULL DEFAULT '',
++                     snap TEXT, ip TEXT NOT NULL DEFAULT '', decided_at INTEGER);
++                   CREATE INDEX IF NOT EXISTS idx_bill_loads_sid ON bill_loads(sid); CREATE INDEX IF NOT EXISTS idx_bill_loads_status ON bill_loads(status);");
+         $db->exec('CREATE TABLE IF NOT EXISTS bill_scans (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, serial TEXT, state TEXT NOT NULL, ip TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS idx_bill_scans_ts ON bill_scans(ts);');
+         $done = true;
+@@ -88,7 +95,7 @@
+     return $db;
+ }
+ /* Printed, unspent bills are money the site owes: never free bankroll. */
+-eg_add_liability(fn() => (int)bills_db()->query("SELECT COALESCE(SUM(amount+faucet),0) FROM bills WHERE status='active'")->fetchColumn());
++eg_add_liability(fn() => (int)bills_db()->query("SELECT COALESCE(SUM(amount+faucet),0) FROM bills WHERE status IN ('active','held')")->fetchColumn());
+ eg_route();                           // wallet API (?eg=...) and wallet/bankroll admin (?admin) - after the hook above
+ 
+ /* ---------------- settings ---------------- */
+@@ -96,7 +103,10 @@
+     $d = ['denoms' => BILL_DEFAULT_DENOMS, 'max' => (string)BILL_DEFAULT_MAX, 'fee' => '0', 'url' => '', 'paused' => '0',
+           'maxdays' => '365',                   // longest "valid for" a printer may choose (days)
+           'faucet' => '0', 'fbudget' => '0',    // faucet reward per printed bill + the most the site gives out per day (both > 0 = faucet on)
+-          'fcap' => '20'];                      // faucet bills per printer per day
++          'fcap' => '20',                       // faucet bills per printer per day
++          'floader' => '1',                     // faucet rewards are paid only through the bill loader (camera + code on screen)
++          'fself' => '0',                       // the printer may load the faucet reward of their own bills
++          'freview' => '0'];                    // percent of loads held for the admin to look at first
+     return eg_meta_get('bill_' . $k) ?? $d[$k];
+ }
+ function bill_denoms(): array {        // milli-weight, ascending
+@@ -247,8 +257,11 @@
+     if ($b['status'] === 'active' && (int)$b['expires'] > 0 && (int)$b['expires'] < time()) $b['status'] = 'expired';   // (the sweep catches up on the next request)
+     if ($b['status'] === 'active') return $out + ['valid' => true, 'state' => 'active', 'msg' => 'Genuine and not spent yet.'
+         . ((int)$b['expires'] > 0 ? ' Valid until ' . gmdate('Y-m-d', (int)$b['expires']) . ' (UTC).' : '')
+-        . ((int)$b['faucet'] > 0 ? ' Carries a ' . eg_fmt((int)$b['faucet']) . ' faucet reward for whoever redeems it (not the printer).' : '')];
++        . ((int)$b['faucet'] > 0 ? (bill_setting('floader') === '1'
++            ? ' Carries a ' . eg_fmt((int)$b['faucet']) . ' faucet reward, paid when the bill is loaded with the camera on the Load a bill page.'
++            : ' Carries a ' . eg_fmt((int)$b['faucet']) . ' faucet reward for whoever redeems it (not the printer).') : '')];
+     bill_log_scan($b['serial'], $b['status']);
++    if ($b['status'] === 'held') return $out + ['valid' => false, 'state' => 'held', 'msg' => 'Genuine. It was just loaded with the camera and is waiting for the site\'s review - it can\'t be redeemed again meanwhile.'];
+     if ($b['status'] === 'redeemed') return $out + ['valid' => false, 'state' => 'redeemed', 'when' => (int)$b['redeemed_at'], 'msg' => 'Genuine, but ALREADY REDEEMED - it has no value any more.'];
+     if ($b['status'] === 'expired') return $out + ['valid' => false, 'state' => 'expired', 'when' => (int)$b['expires'], 'msg' => 'Genuine, but EXPIRED on ' . gmdate('Y-m-d', (int)$b['expires']) . ' - its value went back to the person who printed it.'];
+     return $out + ['valid' => false, 'state' => 'void', 'when' => (int)$b['voided_at'], 'msg' => 'This bill was VOIDED by the site' . ($b['void_reason'] ? ' (' . $b['void_reason'] . ')' : '') . ' - it has no value.'];
+@@ -418,15 +431,22 @@
+                     $ops .= pdf_qr(bill_link($b, $batch['base_url']), $qx, $qy, $qs);
+                     $ops .= pdf_text('F2', $h * 0.062, $px + $pw / 2, $py + $ph * 0.12, $amount . ' EVOTE', $teal, true);
+                     $ops .= pdf_text('F3', $h * 0.042, $px + $pw / 2, $py + $ph * 0.03, $serial, '0 0 0', true);
++                    $tx = $x + $w * 0.075;
++                    if ((int)($b['sec'] ?? 0) === 1) {                     // faucet bill: the 2 security codes for the bill loader
++                        $G = bill_sec_geom($batch['layout']);
++                        foreach (['A', 'B'] as $pos) $ops .= pdf_qr(bill_sec_code($b['serial'], $pos), $x + $G[$pos][0], $y + $h - $G[$pos][1] - $G['s'], $G['s'], 'M');
++                        $tx = $x + $G['tx'];
++                    }
+                     $extra = trim(((int)($batch['expires'] ?? 0) > 0 ? 'VALID UNTIL ' . gmdate('Y-m-d', (int)$batch['expires']) : '') . ((int)($b['faucet'] ?? 0) > 0 ? '  +' . eg_fmt((int)$b['faucet']) . ' FAUCET' : ''));
+                     if ($extra !== '') { $ew = pdf_w($extra, $h * 0.04, 'F2') + 8; $ey = $y + $h * 0.025;
+-                        $ops .= '1 1 1 rg ' . pn($x + $w * 0.075 - 4) . ' ' . pn($ey - 2) . ' ' . pn($ew) . ' ' . pn($h * 0.055) . " re f\n";
+-                        $ops .= pdf_text('F2', $h * 0.04, $x + $w * 0.075, $ey + $h * 0.008, $extra, '0.55 0.1 0.1'); }
++                        $ops .= '1 1 1 rg ' . pn($tx - 4) . ' ' . pn($ey - 2) . ' ' . pn($ew) . ' ' . pn($h * 0.055) . " re f\n";
++                        $ops .= pdf_text('F2', $h * 0.04, $tx, $ey + $h * 0.008, $extra, '0.55 0.1 0.1'); }
+                     if ($fBuilt) {
+-                        $tx = $x + $w * 0.075;
+                         $ops .= pdf_text('F2', $h * 0.13, $tx, $y + $h * 0.70, 'EVOTE', $teal);
+                         $ops .= pdf_text('F2', $h * 0.30, $tx, $y + $h * 0.36, $amount, $teal);
+-                        $ops .= pdf_text('F1', $h * 0.05, $tx, $y + $h * 0.24, 'BEARER BILL - SCAN THE CODE TO CHECK IT', $gold);
++                        $room = $px - $tx - 6;
++                        foreach (['BEARER BILL - SCAN THE CODE TO CHECK IT', 'SCAN THE CODE TO CHECK IT', 'SCAN TO CHECK'] as $hint) if (pdf_w($hint, $h * 0.05, 'F1') <= $room) break;
++                        $ops .= pdf_text('F1', $h * 0.05, $tx, $y + $h * 0.24, $hint, $gold);
+                         $ops .= pdf_text('F1', $h * 0.045, $tx, $y + $h * 0.155, 'Issued ' . gmdate('Y-m-d', (int)$b['issued']) . ($host !== '' ? ' - ' . $host : ''), '0.25 0.25 0.25');
+                     }
+                 } else {
+@@ -574,7 +594,11 @@
+    (E2) lines are ~5 KB and don't fit in a QR: voucher bills use coins at a classic address. */
+ const VBILL_MAX_COINS   = 3;          // coins per voucher bill (one QR, error correction M)
+ const VBILL_MAX_PAYLOAD = 2300;       // characters in the back QR (version 40-M holds 2331)
+-const VBILL_MAX_PER_JOB = 40;         // voucher bills printed together on sheets (4 or 10 per page)
++const VBILL_MAX_PER_JOB = 40;
++const LOAD_OTP_STEP = 5;              // the code on the Load page changes every 5 seconds
++const LOAD_OTP_MAX_AGE = 20;          // a scan must use a code at most this many seconds old
++const LOAD_PAGE_IDLE = 120;           // a Load page that stopped asking for codes is closed after this
++const LOAD_SNAP_MAX = 1500000;        // the snapshot of the scan kept for the admin (bytes)         // voucher bills printed together on sheets (4 or 10 per page)
+ const VBILL_MIN_MODULE_PT = 0.85;     // smallest QR square on the printed back (points; 0.85 pt = 0.3 mm): smaller won't scan reliably
+ function vbill_lines_from($v): array {         // voucher JSON / #rawtx= or #voucher= link / raw lines -> [line => fields] made out to this site
+     $raw = [];
+@@ -718,10 +742,179 @@
+ }
+ 
+ 
++/* ================= the bill loader =================
++   The Load page shows a code (QR) that changes every few seconds, signed by the site and tied to that page.
++   A camera (phone, or a webcam pointed at the screen) has to see that code AND the printed bill - its main QR
++   plus, on faucet bills, its 2 small security codes - in one frame. The site then checks: the code is the one
++   showing right now, the 3 bill codes belong to each other, and they sit where they are on a real bill of that
++   size. The bill (and its faucet reward) is loaded into the wallet of the person whose screen showed the code.
++   None of this can PROVE paper - someone can fake all of it with enough effort - it makes it far more work than
++   the reward is worth, and the admin can hold scans for review and look at the snapshot of each one. */
++function bill_hkey(): string {                     // the site's secret for the codes (never leaves the server)
++    $k = eg_meta_get('bill_hkey');
++    if ($k === null) { eg_meta_set('bill_hkey', bin2hex(random_bytes(32))); $k = (string)eg_meta_get('bill_hkey'); }
++    return hex2bin($k);
++}
++function bill_mac(string $msg, int $chars = 10): string {   // Crockford base32 of an HMAC - upper case, so the QR stays small
++    $h = hash_hmac('sha256', $msg, bill_hkey(), true); $bits = '';
++    foreach (str_split(substr($h, 0, 8)) as $c) $bits .= str_pad(decbin(ord($c)), 8, '0', STR_PAD_LEFT);
++    $s = ''; for ($i = 0; $i < $chars * 5; $i += 5) $s .= BILL_B32[bindec(substr($bits, $i, 5))];
++    return $s;
++}
++/* the 2 security codes of a faucet bill: A = top left, B = bottom left. Each is signed with the serial AND its spot. */
++function bill_sec_code(string $serial, string $pos): string { return "EVS1.$serial.$pos." . bill_mac("EVS1|$serial|$pos"); }
++function bill_sec_parse(string $t): ?array {
++    if (!preg_match('/^EVS1\.([0-9A-Z]{16})\.([AB])\.([0-9A-Z]{10})$/', trim($t), $m)) return null;
++    return ['serial' => $m[1], 'pos' => $m[2], 'ok' => hash_equals(bill_mac("EVS1|{$m[1]}|{$m[2]}"), $m[3])];
++}
++/* where things are on the FRONT of a site bill of a layout. Bill units (points), origin top left, y down. */
++function bill_sec_geom(string $layout): array {
++    $L = BILL_LAYOUTS[$layout] ?? BILL_LAYOUTS['large']; $w = $L['w']; $h = $L['h'];
++    $s = $h * 0.34; $m = $w * 0.02; $top = $h * 0.04;
++    $pw = $w * 0.31; $px = $w - $pw - $w * 0.045; $py = $h * 0.1; $ph = $h * 0.8;            // the QR box (as in bill_pdf)
++    $qs = min($pw * 0.9, $ph * 0.74); $qx = $px + ($pw - $qs) / 2; $qyTop = $h - ($py + $ph - ($pw - $qs) / 2);
++    return ['w' => $w, 'h' => $h, 's' => $s, 'A' => [$m, $top], 'B' => [$m, $h - $top - $s], 'tx' => $m + $s + $w * 0.025,
++            'q' => [$qx, $qyTop, $qs]];
++}
++/* the rotating code on a Load page: EVL1.<page>.<time>.<mac> */
++function bill_otp(string $sid, int $t): string { return "EVL1.$sid.$t." . bill_mac("EVL1|$sid|$t"); }
++function bill_otp_parse(string $t): ?array {
++    if (!preg_match('/^EVL1\.([0-9A-Z]{16})\.(\d{9,11})\.([0-9A-Z]{10})$/', trim($t), $m)) return null;
++    return ['sid' => $m[1], 't' => (int)$m[2], 'ok' => hash_equals(bill_mac("EVL1|{$m[1]}|{$m[2]}"), $m[3])];
++}
++function bill_qr_svg(string $text): string {        // a QR as inline SVG for the screen
++    $m = QRCode::encode($text, 'M')->getMatrix(); $n = count($m); $q = 4; $d = '';
++    for ($r = 0; $r < $n; $r++) for ($c = 0; $c < $n; $c++) if ($m[$r][$c]) $d .= 'M' . ($c + $q) . ' ' . ($r + $q) . 'h1v1h-1z';
++    $z = $n + 2 * $q;
++    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' . $z . ' ' . $z . '" shape-rendering="crispEdges"><rect width="' . $z . '" height="' . $z . '" fill="#fff"/><path d="' . $d . '" fill="#000"/></svg>';
++}
++/* ---- geometry: a homography from bill units to the camera picture, from the 4 corners of the main QR ---- */
++function bill_homography(array $src, array $dst): ?array {     // 4 point pairs -> 3x3 (h33 = 1)
++    $A = []; $b = [];
++    for ($i = 0; $i < 4; $i++) {
++        [$x, $y] = $src[$i]; [$u, $v] = $dst[$i];
++        $A[] = [$x, $y, 1, 0, 0, 0, -$u * $x, -$u * $y]; $b[] = $u;
++        $A[] = [0, 0, 0, $x, $y, 1, -$v * $x, -$v * $y]; $b[] = $v;
++    }
++    for ($c = 0; $c < 8; $c++) {                               // Gauss-Jordan with partial pivoting
++        $p = $c; for ($r = $c + 1; $r < 8; $r++) if (abs($A[$r][$c]) > abs($A[$p][$c])) $p = $r;
++        if (abs($A[$p][$c]) < 1e-12) return null;
++        [$A[$c], $A[$p]] = [$A[$p], $A[$c]]; [$b[$c], $b[$p]] = [$b[$p], $b[$c]];
++        for ($r = 0; $r < 8; $r++) { if ($r === $c) continue; $f = $A[$r][$c] / $A[$c][$c]; if ($f == 0) continue;
++            for ($k = $c; $k < 8; $k++) $A[$r][$k] -= $f * $A[$c][$k]; $b[$r] -= $f * $b[$c]; }
++    }
++    $h = []; for ($i = 0; $i < 8; $i++) $h[] = $b[$i] / $A[$i][$i];
++    return [[$h[0], $h[1], $h[2]], [$h[3], $h[4], $h[5]], [$h[6], $h[7], 1.0]];
++}
++function bill_hpt(array $H, float $x, float $y): array {
++    $d = $H[2][0] * $x + $H[2][1] * $y + 1.0; if (abs($d) < 1e-9) $d = 1e-9;
++    return [($H[0][0] * $x + $H[0][1] * $y + $H[0][2]) / $d, ($H[1][0] * $x + $H[1][1] * $y + $H[1][2]) / $d];
++}
++function bill_dist(array $a, array $b): float { return hypot($a[0] - $b[0], $a[1] - $b[1]); }
++function bill_quad_ok($q): ?array {                    // [[x,y] x4] = top-left, top-right, bottom-right, bottom-left of the code
++    if (!is_array($q) || count($q) !== 4) return null; $o = [];
++    foreach (array_values($q) as $p) { if (!is_array($p) || count($p) < 2 || !is_numeric($p[0] ?? null) || !is_numeric($p[1] ?? null)) return null; $o[] = [(float)$p[0], (float)$p[1]]; }
++    $side = (bill_dist($o[0], $o[1]) + bill_dist($o[1], $o[2]) + bill_dist($o[2], $o[3]) + bill_dist($o[3], $o[0])) / 4;
++    return $side >= 8 ? $o : null;
++}
++function bill_quad_center(array $q): array { return [($q[0][0] + $q[1][0] + $q[2][0] + $q[3][0]) / 4, ($q[0][1] + $q[1][1] + $q[2][1] + $q[3][1]) / 4]; }
++function bill_quad_side(array $q): float { return (bill_dist($q[0], $q[1]) + bill_dist($q[1], $q[2]) + bill_dist($q[2], $q[3]) + bill_dist($q[3], $q[0])) / 4; }
++function bill_quad_angle(array $q): float { return atan2($q[1][1] - $q[0][1], $q[1][0] - $q[0][0]); }
++function bill_angle_diff(float $a, float $b): float { $d = fmod(abs($a - $b), 2 * M_PI); return rad2deg($d > M_PI ? 2 * M_PI - $d : $d); }
++/* Do the 2 security codes sit where they are on a real bill, judged from the main QR? -> null = yes, else the reason */
++function bill_geom_check(array $bill, string $layout, array $main, array $secs): ?string {
++    $G = bill_sec_geom($layout); [$qx, $qy, $qs] = $G['q'];
++    $n = count(QRCode::encode(bill_link($bill, (string)$bill['base_url']), 'Q')->getMatrix()); $md = $qs / ($n + 8);
++    $src = [[$qx + 4 * $md, $qy + 4 * $md], [$qx + $qs - 4 * $md, $qy + 4 * $md], [$qx + $qs - 4 * $md, $qy + $qs - 4 * $md], [$qx + 4 * $md, $qy + $qs - 4 * $md]];
++    $H = bill_homography($src, $main); if (!$H) return 'the bill code could not be measured';
++    $mside = bill_quad_side($main); $mang = bill_quad_angle($main);
++    foreach (['A', 'B'] as $pos) {
++        $q = $secs[$pos]; [$sx, $sy] = $G[$pos]; $s = $G['s'];
++        $pc = bill_hpt($H, $sx + $s / 2, $sy + $s / 2);
++        $ns = count(QRCode::encode(bill_sec_code($bill['serial'], $pos), 'M')->getMatrix()); $in = $s * 4 / ($ns + 8);
++        $psz = (bill_dist(bill_hpt($H, $sx + $in, $sy + $in), bill_hpt($H, $sx + $s - $in, $sy + $in)) + bill_dist(bill_hpt($H, $sx + $in, $sy + $s - $in), bill_hpt($H, $sx + $s - $in, $sy + $s - $in))) / 2;
++        $off = bill_dist($pc, bill_quad_center($q)) / $mside; $ratio = bill_quad_side($q) / max(1.0, $psz);
++        if ($off > 0.45) return "security code $pos is not where it is on a real bill (" . round($off, 2) . ')';
++        if ($ratio < 0.6 || $ratio > 1.6) return "security code $pos is not the size it is on a real bill (" . round($ratio, 2) . ')';
++        if (bill_angle_diff(bill_quad_angle($q), $mang) > 25) return "security code $pos is turned differently from the bill";
++    }
++    return null;
++}
++/* Same flat screen? The code on the monitor and the bill's QR with the very same turn and the very same perspective
++   = probably both shown on one screen (a real bill held beside a monitor almost never lines up that exactly). */
++function bill_same_plane(array $otp, array $main): bool {
++    $lr = fn($q) => bill_dist($q[0], $q[3]) / max(1e-6, bill_dist($q[1], $q[2]));
++    $tb = fn($q) => bill_dist($q[0], $q[1]) / max(1e-6, bill_dist($q[3], $q[2]));
++    return bill_angle_diff(bill_quad_angle($otp), bill_quad_angle($main)) < 1.5 && abs($lr($otp) - $lr($main)) < 0.02 && abs($tb($otp) - $tb($main)) < 0.02;
++}
++/* pay a loaded bill into a wallet (inside a transaction); the bill must be in $from state */
++function bill_load_pay(PDO $db, string $serial, string $player, int $amount, int $bonus, string $from): bool {
++    $u = $db->prepare("UPDATE bills SET status='redeemed', redeemed_by=?, redeemed_at=?, paid=? WHERE serial=? AND status=?");
++    $u->execute([$player, time(), $amount + $bonus, $serial, $from]);
++    if ($u->rowCount() !== 1) return false;
++    $db->prepare('UPDATE eg_players SET balance=balance+?, updated=? WHERE id=?')->execute([$amount + $bonus, time(), $player]);
++    return true;
++}
++function bill_snap_dir(): string { $d = EG_DATA_DIR . '/loads'; if (!is_dir($d)) mkdir($d, 0700, true); return $d; }
++
++/* the multi-code camera reader for the Load page: every QR in one frame, with its 4 corners */
++const BILL_LOAD_JS = <<<'JS'
++const blDone = out => out.some(o => /^EVL1\./.test(o.t)) && out.some(o => /EVB1\./.test(o.t)) && out.filter(o => /^EVS1\./.test(o.t)).length >= 2;
++/* -> [{t: text, q: [[x,y] x4]}] in the coordinates of the frame canvas f */
++async function blReadAll(f) {
++  await billQrLib(); if (!window.jsQR) throw new Error('The QR reader (jsqr.js) is missing on this site.');
++  const c = document.createElement('canvas'); c.width = f.width; c.height = f.height; c.getContext('2d', { willReadFrequently: true }).drawImage(f, 0, 0);
++  const out = []; blScan(c, out, [1, 0.6, 0.4, 0.25], p => p, blDone);
++  const anchor = out.find(x => /EVB1\./.test(x.t)) || out.find(x => /^EVS1\./.test(x.t));
++  if (anchor && !blDone(out)) {               // small codes: look again around the bill, enlarged
++    const q = anchor.q, cx = (q[0][0] + q[2][0]) / 2, cy = (q[0][1] + q[2][1]) / 2;
++    const side = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), R = side * (/EVB1\./.test(anchor.t) ? 4.4 : 7.5);
++    const x0 = Math.max(0, cx - R), y0 = Math.max(0, cy - R), x1 = Math.min(f.width, cx + R), y1 = Math.min(f.height, cy + R);
++    const k = Math.min(2.5, 2200 / Math.max(1, x1 - x0, y1 - y0));
++    if (k > 1.15) {
++      const z = document.createElement('canvas'); z.width = Math.round((x1 - x0) * k); z.height = Math.round((y1 - y0) * k);
++      const g = z.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high'; g.drawImage(c, x0, y0, x1 - x0, y1 - y0, 0, 0, z.width, z.height);
++      blScan(z, out, [1, 0.6, 0.4], p => [p[0] / k + x0, p[1] / k + y0], blDone);
++    }
++  }
++  return out;
++}
++JS;
++
+ /* Camera / photo QR reader for the bill pages. Phones and laptops: the camera needs an https page (or localhost). */
+ const BILL_SCAN_JS = <<<'JS'
+ async function billQrLib() { if (window.jsQR) return true; return new Promise(res => { const s = document.createElement('script'); s.src = '?js=jsqr'; s.onload = () => res(!!window.jsQR); s.onerror = () => res(false); document.head.appendChild(s); }); }
+-async function billQrFromCanvas(c) { await billQrLib(); if (!window.jsQR) return null; const g = c.getContext('2d'); const d = g.getImageData(0, 0, c.width, c.height); const r = jsQR(d.data, d.width, d.height, { inversionAttempts: 'attemptBoth' }); return r ? r.data : null; }
++function blMask(g, q, grow) {                 // paint a found code white so the next pass finds the others
++  const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
++  g.fillStyle = '#fff'; g.beginPath(); q.forEach((p, i) => { const x = cx + (p[0] - cx) * grow, y = cy + (p[1] - cy) * grow; i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.closePath(); g.fill();
++}
++/* jsQR reads ONE code per call and gets confused when several are in view, so: the whole frame, then overlapping
++   square windows (100%, 60%, 40%, 25% of the short side), painting each code white once read; then the area around the bill
++   enlarged, for the small security codes. Stops as soon as the screen code, the bill and 2 security codes are found. */
++function blWin(g, x, y, w, h, out, map) {
++  for (let n = 0; n < 4; n++) {
++    const d = g.getImageData(x, y, w, h); const r = jsQR(d.data, w, h, { inversionAttempts: 'dontInvert' });
++    if (!r || !r.data) return;
++    const L = r.location, q = [L.topLeftCorner, L.topRightCorner, L.bottomRightCorner, L.bottomLeftCorner].map(p => [p.x + x, p.y + y]);
++    out.push({ t: r.data, q: q.map(map) }); blMask(g, q, 1.3);
++  }
++}
++function blScan(c, out, fracs, map, enough) {
++  const g = c.getContext('2d', { willReadFrequently: true }), W = c.width, H = c.height;
++  blWin(g, 0, 0, W, H, out, map);
++  for (const f of fracs) {
++    if (enough(out)) return;
++    const s = Math.round(Math.min(W, H) * f), st = Math.round(s / 2);
++    for (let y = 0; y + s <= H + st - 1; y += st) for (let x = 0; x + s <= W + st - 1; x += st) blWin(g, Math.min(x, W - s), Math.min(y, H - s), s, s, out, map);
++  }
++}
++
++const billSide = t => /^EV[SL]1\./.test(t);     // a faucet bill's small security codes / a Load page's screen code: not the bill itself
++async function billQrFromCanvas(c, fracs) { await billQrLib(); if (!window.jsQR) return null;
++  const g = c.getContext('2d', { willReadFrequently: true }); const d = g.getImageData(0, 0, c.width, c.height);
++  const r = jsQR(d.data, d.width, d.height, { inversionAttempts: 'attemptBoth' }); if (r && r.data && !billSide(r.data)) return r.data;
++  const out = []; blScan(c, out, fracs || [1, 0.6, 0.4], p => p, o => o.some(x => !billSide(x.t)));
++  const hit = out.find(x => !billSide(x.t)); return hit ? hit.t : null; }
+ async function billScan(onText) {
+   const ov = document.createElement('div'); ov.className = 'scanov';
+   ov.innerHTML = '<div class="scanbox"><video playsinline muted></video><div class="tiny" data-m>Point the camera at the QR code…</div>'
+@@ -749,8 +942,8 @@
+     if (done) return;
+     if (v.videoWidth) {
+       try {
+-        if (det) { const r = await det.detect(v); if (r.length) return found(r[0].rawValue); }
+-        else { c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0); const t = await billQrFromCanvas(c); if (t) return found(t); }
++        if (det) { const r = (await det.detect(v)).find(x => !billSide(x.rawValue)); if (r) return found(r.rawValue); }
++        else { c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0); const t = await billQrFromCanvas(c, [1, 0.6]); if (t) return found(t); }
+       } catch (e) {}
+     }
+     setTimeout(tick, 180);
+@@ -853,10 +1046,10 @@
+                         $nf = max(0, min($count, (int)bill_setting('fcap') - (int)$q->fetchColumn(), intdiv(max(0, $budget - $used), $f)));
+                         if ($nf > 0) { try { $free = eg_bank()['free']; } catch (Throwable $e) { $free = 0; } $nf = max(0, min($nf, intdiv(max(0, $free), $f))); }
+                     }
+-                    $ins = $db->prepare('INSERT OR IGNORE INTO bills(serial,batch_id,amount,issued,sig,faucet) VALUES(?,?,?,?,?,?)');
++                    $ins = $db->prepare('INSERT OR IGNORE INTO bills(serial,batch_id,amount,issued,sig,faucet,sec) VALUES(?,?,?,?,?,?,?)');
+                     for ($i = 0; $i < $count; ) {
+                         $s = bill_new_serial();
+-                        $ins->execute([$s, $bid, $denom, $now, b64u(sodium_crypto_sign_detached(bill_msg($s, $denom, $now), $kp['sk'])), $i < $nf ? $f : 0]);
++                        $ins->execute([$s, $bid, $denom, $now, b64u(sodium_crypto_sign_detached(bill_msg($s, $denom, $now), $kp['sk'])), $i < $nf ? $f : 0, $i < $nf ? 1 : 0]);
+                         if ($ins->rowCount() === 1) $i++;                          // (a serial clash is ~impossible; just draw again)
+                     }
+                     $db->commit();
+@@ -998,6 +1191,97 @@
+             });
+             eg_out(['ok' => true, 'balance' => eg_fmt((int)eg_player()['balance'])] + $r);
+         }
++        case 'lpage': {                      // open a Load page: it will show a code that changes every few seconds
++            $p = eg_player(true); $sid = bill_new_serial(); $now = time();
++            $db = bills_db(); $db->prepare('DELETE FROM bill_lpages WHERE seen<?')->execute([$now - 86400]);
++            $db->prepare('INSERT INTO bill_lpages(sid,player,created,seen) VALUES(?,?,?,?)')->execute([$sid, $p['id'], $now, $now]);
++            eg_out(['ok' => true, 'page' => $sid, 'step' => LOAD_OTP_STEP, 'scan_url' => bill_base_url() . '?load=scan',
++                    'faucet_loader' => bill_setting('floader') === '1', 'self' => bill_setting('fself') === '1']);
++        }
++        case 'lotp': {                       // the Load page asks for its current code (and the result of the last load)
++            $p = eg_player(); $sid = (string)($in['page'] ?? ''); $db = bills_db();
++            $q = $db->prepare('SELECT * FROM bill_lpages WHERE sid=?'); $q->execute([$sid]); $pg = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
++            if (!$pg || !$p || !hash_equals($pg['player'], $p['id'])) throw new EgError('this Load page is not yours - reload it');
++            if ((int)$pg['seen'] < time() - LOAD_PAGE_IDLE) throw new EgError('this Load page timed out - press Start again');
++            $db->prepare('UPDATE bill_lpages SET seen=? WHERE sid=?')->execute([time(), $sid]);
++            $t = intdiv(time(), LOAD_OTP_STEP) * LOAD_OTP_STEP; $code = bill_otp($sid, $t);
++            $q = $db->prepare('SELECT id, ts, serial, amount, bonus, status, msg FROM bill_loads WHERE sid=? ORDER BY id DESC LIMIT 5'); $q->execute([$sid]);
++            $loads = array_map(fn($x) => ['id' => (int)$x['id'], 'ts' => (int)$x['ts'], 'serial' => bill_fmt_serial($x['serial']), 'amount' => eg_fmt((int)$x['amount']),
++                'bonus' => eg_fmt((int)$x['bonus']), 'status' => $x['status'], 'msg' => $x['msg']], $q->fetchAll(PDO::FETCH_ASSOC));
++            eg_out(['ok' => true, 'code' => $code, 'svg' => bill_qr_svg($code), 'next' => $t + LOAD_OTP_STEP - time(), 'loads' => $loads,
++                    'balance' => eg_fmt((int)$p['balance'])]);
++        }
++        case 'load': {                       // a camera frame with the code from a Load page + a bill -> load it
++            bill_rate_limit();
++            $codes = $in['codes'] ?? null;
++            if (!is_array($codes) || !$codes || count($codes) > 10) throw new EgError('no codes were read from the picture');
++            $otp = null; $bills = []; $secs = []; $ign = 0;
++            foreach ($codes as $c) {
++                $t = is_array($c) ? trim((string)($c['t'] ?? '')) : ''; $qd = is_array($c) ? bill_quad_ok($c['q'] ?? null) : null;
++                if ($t === '' || strlen($t) > 600) continue;
++                if (($o = bill_otp_parse($t)) !== null) { if ($otp === null || $o['t'] > $otp['t']) $otp = $o + ['q' => $qd]; continue; }
++                if (($sc = bill_sec_parse($t)) !== null) { $secs[] = $sc + ['q' => $qd]; continue; }
++                $bc = bill_parse_input($t);
++                if ($bc['kind'] === 'code') { $bills[$bc['serial']] = ['raw' => $t, 'q' => $qd]; continue; }
++                $ign++;
++            }
++            if ($otp === null) throw new EgError('The code from your Load page is not in the picture. Hold the bill right next to the code on your screen so the camera sees both.');
++            if (!$otp['ok']) throw new EgError('That screen code was not made by this site.');
++            $age = time() - $otp['t'];
++            if ($age > LOAD_OTP_MAX_AGE || $age < -LOAD_OTP_STEP) throw new EgError("That screen code is too old ({$age} s). It has to be the one showing right now - keep the Load page open and scan again.");
++            $db = bills_db();
++            $q = $db->prepare('SELECT * FROM bill_lpages WHERE sid=?'); $q->execute([$otp['sid']]); $pg = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
++            if (!$pg || (int)$pg['seen'] < time() - LOAD_PAGE_IDLE) throw new EgError('That Load page was closed or timed out - press Start on it again.');
++            if (!$bills) throw new EgError('No bill in the picture (or its QR could not be read). Hold the front of the bill flat beside the screen code.');
++            if (count($bills) > 1) throw new EgError('Load one bill at a time - there are ' . count($bills) . ' bills in the picture.');
++            $serial = array_key_first($bills); $bq = $bills[$serial];
++            $chk = bill_check($bq['raw']);
++            if (!$chk['valid']) throw new EgError($chk['msg']);
++            $q = $db->prepare('SELECT x.*, b.player AS printer, b.layout, b.base_url, b.kind FROM bills x JOIN bill_batches b ON b.id=x.batch_id WHERE x.serial=?');
++            $q->execute([$serial]); $b = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
++            $flags = [];
++            if ((int)$b['sec'] === 1) {
++                $have = [];
++                foreach ($secs as $sc) {
++                    if (!$sc['ok'] || $sc['serial'] !== $serial) { bill_log_scan($serial, 'forged'); throw new EgError('NOT GENUINE: the small security codes do not belong to this bill.'); }
++                    $have[$sc['pos']] = $sc['q'];
++                }
++                if (count($have) < 2) throw new EgError('Both small security codes on the left of the bill (top and bottom corner) must be readable in the picture too. Hold the bill flat and a little closer.');
++                if (!$bq['q'] || !$have['A'] || !$have['B']) throw new EgError('The positions of the codes are missing - use the camera on the Load page.');
++                $why = bill_geom_check($b, (string)$b['layout'], $bq['q'], $have);
++                if ($why !== null) { bill_log_scan($serial, 'geometry'); throw new EgError('The codes in the picture do not match a printed bill: ' . $why . '. Scan the real printed bill, held flat.'); }
++            } elseif ((int)$b['faucet'] > 0) $flags[] = 'old-bill';               // printed before the security codes existed
++            if ($otp['q'] && $bq['q'] && bill_same_plane($otp['q'], $bq['q'])) $flags[] = 'same-screen?';
++            $rv = (int)bill_setting('freview'); if ($rv > 0 && random_int(1, 100) <= $rv) $flags[] = 'spot-check';
++            $snap = (string)($in['snap'] ?? ''); $jpg = null;
++            if ($snap !== '') { $jpg = base64_decode(preg_replace('~^data:image/jpeg;base64,~', '', $snap) ?? '', true); if ($jpg === false || strlen($jpg) > LOAD_SNAP_MAX || substr($jpg, 0, 3) !== "\xFF\xD8\xFF") $jpg = null; }
++            if ($jpg === null) throw new EgError('The snapshot of the scan is missing - use the camera on the Load page.');
++            $to = (string)$pg['player']; $amount = (int)$b['amount']; $bonus = (int)$b['faucet'];
++            $mine = hash_equals((string)$b['printer'], $to);
++            if ($mine && bill_setting('fself') !== '1') $bonus = 0;               // the printer only gets the bill's own value back
++            $hold = (bool)array_intersect($flags, ['same-screen?', 'spot-check']);
++            $r = eg_lock(function () use ($db, $serial, $to, $amount, $bonus, $hold, $flags, $otp, $jpg, $mine, $b) {
++                $db->beginTransaction();
++                try {
++                    if ($hold) {
++                        $u = $db->prepare("UPDATE bills SET status='held' WHERE serial=? AND status='active'"); $u->execute([$serial]);
++                        $ok = $u->rowCount() === 1;
++                    } else $ok = bill_load_pay($db, $serial, $to, $amount, $bonus, 'active');
++                    if (!$ok) throw new EgError('Already redeemed a moment ago.');
++                    $msg = $hold ? 'Waiting for the site\'s review (' . implode(', ', $flags) . '). It is loaded as soon as the admin approves it.'
++                                 : 'Loaded ' . eg_fmt($amount + $bonus) . ' into your wallet' . ($bonus ? ' (' . eg_fmt($amount) . ' + ' . eg_fmt($bonus) . ' faucet reward)' : '') . '.'
++                                   . ($mine && (int)$b['faucet'] > 0 && !$bonus ? ' You printed this bill, so you get its own value back, without the faucet reward.' : '');
++                    $db->prepare('INSERT INTO bill_loads(ts,sid,player,serial,amount,bonus,status,flags,msg,ip) VALUES(?,?,?,?,?,?,?,?,?,?)')
++                       ->execute([time(), $otp['sid'], $to, $serial, $amount, $bonus, $hold ? 'review' : 'loaded', implode(',', $flags), $msg, hash('sha256', 'bills|' . ($_SERVER['REMOTE_ADDR'] ?? ''))]);
++                    $id = (int)$db->lastInsertId(); $f = bill_snap_dir() . "/$id.jpg";
++                    if (file_put_contents($f, $jpg) === false) throw new EgError('could not save the snapshot');
++                    $db->prepare('UPDATE bill_loads SET snap=? WHERE id=?')->execute(["$id.jpg", $id]);
++                    $db->commit();
++                    return ['id' => $id, 'status' => $hold ? 'review' : 'loaded', 'msg' => $msg];
++                } catch (Throwable $e) { $db->rollBack(); throw $e; }
++            });
++            eg_out(['ok' => true, 'serial' => bill_fmt_serial($serial), 'amount' => eg_fmt($amount), 'bonus' => eg_fmt($bonus), 'flags' => $flags] + $r);
++        }
+         case 'redeem': {                     // the bills' value goes into this wallet (withdraw it to an EVOTE address from the wallet drawer)
+             $list = $in['bills'] ?? [(string)($in['bill'] ?? '')];
+             if (!is_array($list) || !$list || count($list) > 100) throw new EgError('redeem 1 to 100 bills at a time');
+@@ -1012,7 +1296,9 @@
+                         if ($c['kind'] !== 'code') { $res[] = ['ok' => false, 'msg' => $c['kind'] === 'serial' ? 'Scan the QR (the full code) to redeem - the serial alone can only check a bill.' : 'Not a bill code.']; continue; }
+                         $chk = bill_check((string)$raw);
+                         if (!$chk['valid']) { $res[] = ['ok' => false, 'serial' => $chk['serial'] ?? '', 'msg' => $chk['msg']]; continue; }
+-                        $q = $db->prepare('SELECT x.amount, x.faucet, b.player FROM bills x JOIN bill_batches b ON b.id=x.batch_id WHERE x.serial=?'); $q->execute([$c['serial']]); $b = $q->fetch(PDO::FETCH_ASSOC);
++                        $q = $db->prepare('SELECT x.amount, x.faucet, b.player FROM bills x JOIN bill_batches b ON b.id=x.batch_id WHERE x.serial=?'); $q->execute([$c['serial']]); $b = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
++                        if ((int)$b['faucet'] > 0 && bill_setting('floader') === '1') {     // faucet rewards are paid through the bill loader only
++                            $res[] = ['ok' => false, 'serial' => $chk['serial'], 'loader' => true, 'msg' => 'This bill carries a ' . eg_fmt((int)$b['faucet']) . ' faucet reward, which is only paid through Load a bill: hold the bill next to the code on your screen and scan both with the camera.']; continue; }
+                         $bonus = hash_equals((string)$b['player'], (string)$p['id']) ? 0 : (int)$b['faucet'];   // the printer can't cash their own faucet bills
+                         $pay = (int)$b['amount'] + $bonus;
+                         $u->execute([$p['id'], $now, $pay, $c['serial']]);
+@@ -1051,6 +1337,11 @@
+                                      'redeemed' => (int)$t['rn'], 'void' => (int)$t['vn'], 'expired' => (int)$t['en'], 'fees' => eg_fmt($fees)],
+                         'faucet' => ['on' => bill_faucet() > 0, 'owed' => eg_fmt((int)$fs['owed']), 'paid' => eg_fmt((int)$fs['paidout']), 'kept' => eg_fmt((int)$fs['kept']), 'today' => eg_fmt($ftoday)],
+                         'scans' => $scans, 'printers' => $printers,
++                        'loads' => array_map(fn($x) => ['id' => (int)$x['id'], 'ts' => (int)$x['ts'], 'serial' => bill_fmt_serial($x['serial']), 'amount' => eg_fmt((int)$x['amount']),
++                            'bonus' => eg_fmt((int)$x['bonus']), 'player' => substr($x['player'], 0, 10), 'status' => $x['status'], 'flags' => $x['flags'], 'ip' => substr($x['ip'], 0, 8)],
++                            $db->query("SELECT * FROM bill_loads ORDER BY (status='review') DESC, id DESC LIMIT 40")->fetchAll(PDO::FETCH_ASSOC)),
++                        'loader' => ['floader' => bill_setting('floader') === '1', 'fself' => bill_setting('fself') === '1', 'freview' => (int)bill_setting('freview'),
++                            'review' => (int)$db->query("SELECT COUNT(*) FROM bill_loads WHERE status='review'")->fetchColumn()],
+                         'settings' => ['denoms' => bill_setting('denoms'), 'max' => bill_setting('max'), 'fee' => bill_setting('fee'), 'url' => bill_setting('url'), 'paused' => bill_setting('paused') === '1', 'maxdays' => bill_setting('maxdays'), 'faucet' => bill_setting('faucet'), 'fbudget' => bill_setting('fbudget'), 'fcap' => bill_setting('fcap'), 'auto_url' => bill_base_url()],
+                         'templates' => $tpl, 'batches' => bill_batches_view('1', [], 40)]);
+             }
+@@ -1067,6 +1358,9 @@
+                     if (eg_parse_amount((string)($in[$k] ?? '0')) === null) eg_fail("$lbl: a number of weight (0 = faucet off)");
+                 $fc = (int)($in['fcap'] ?? 20); if ($fc < 0 || $fc > 1000) eg_fail('faucet bills per printer per day: 0 to 1000');
+                 eg_meta_set('bill_fee', (string)$in['fee']); eg_meta_set('bill_url', $url); eg_meta_set('bill_paused', !empty($in['paused']) ? '1' : '0');
++                if (array_key_exists('freview', $in)) { $rv = (int)$in['freview']; if ($rv < 0 || $rv > 100) eg_fail('loads held for review: 0 to 100 percent'); eg_meta_set('bill_freview', (string)$rv); }
++                if (array_key_exists('floader', $in)) eg_meta_set('bill_floader', !empty($in['floader']) ? '1' : '0');
++                if (array_key_exists('fself', $in)) eg_meta_set('bill_fself', !empty($in['fself']) ? '1' : '0');
+                 eg_meta_set('bill_maxdays', (string)$md); eg_meta_set('bill_faucet', (string)($in['faucet'] ?? '0')); eg_meta_set('bill_fbudget', (string)($in['fbudget'] ?? '0')); eg_meta_set('bill_fcap', (string)$fc);
+                 eg_out(['ok' => true]);
+             }
+@@ -1107,6 +1401,36 @@
+                 });
+                 eg_out(['ok' => true] + $r);
+             }
++            if ($op === 'lsnap') {                   // the snapshot of one load
++                $q = $db->prepare('SELECT snap FROM bill_loads WHERE id=?'); $q->execute([(int)($in['id'] ?? 0)]); $f = (string)$q->fetchColumn(); $q->closeCursor();
++                if ($f === '' || !preg_match('/^\d+\.jpg$/', $f) || !is_file(bill_snap_dir() . '/' . $f)) eg_fail('no snapshot for this load');
++                eg_out(['ok' => true, 'img' => 'data:image/jpeg;base64,' . base64_encode((string)file_get_contents(bill_snap_dir() . '/' . $f))]);
++            }
++            if ($op === 'lreview') {                 // approve (pay) / reject (the bill is unspent again) / void a held load
++                $id = (int)($in['id'] ?? 0); $act = (string)($in['action'] ?? '');
++                if (!in_array($act, ['approve', 'reject', 'void'], true)) eg_fail('approve, reject or void');
++                $r = eg_lock(function () use ($id, $act) {
++                    $db = bills_db(); $db->beginTransaction();
++                    try {
++                        $q = $db->prepare("SELECT * FROM bill_loads WHERE id=? AND status='review'"); $q->execute([$id]); $l = $q->fetch(PDO::FETCH_ASSOC); $q->closeCursor();
++                        if (!$l) throw new EgError('no load waiting for review with that number');
++                        if ($act === 'approve') {
++                            if (!bill_load_pay($db, $l['serial'], $l['player'], (int)$l['amount'], (int)$l['bonus'], 'held')) throw new EgError('the bill is not held any more');
++                            $st = 'loaded'; $msg = 'Approved and loaded: ' . eg_fmt((int)$l['amount'] + (int)$l['bonus']) . ' into your wallet.';
++                        } else {
++                            $u = $act === 'void' ? $db->prepare("UPDATE bills SET status='void', void_reason='rejected in the bill loader review', voided_at=? WHERE serial=? AND status='held'")
++                                                 : $db->prepare("UPDATE bills SET status='active' WHERE serial=? AND status='held'");
++                            $u->execute($act === 'void' ? [time(), $l['serial']] : [$l['serial']]);
++                            if ($u->rowCount() !== 1) throw new EgError('the bill is not held any more');
++                            $st = 'rejected'; $msg = $act === 'void' ? 'Rejected by the site: the bill was voided.' : 'Not approved by the site. The bill is unspent again.';
++                        }
++                        $db->prepare('UPDATE bill_loads SET status=?, msg=?, decided_at=? WHERE id=?')->execute([$st, $msg, time(), $id]);
++                        $db->commit();
++                        return ['status' => $st];
++                    } catch (Throwable $e) { $db->rollBack(); throw $e; }
++                });
++                eg_out(['ok' => true] + $r);
++            }
+             if ($op === 'pdf') {
+                 $q = $db->prepare('SELECT * FROM bill_batches WHERE id=?'); $q->execute([(int)($in['batch'] ?? 0)]); $batch = $q->fetch(PDO::FETCH_ASSOC);
+                 if (!$batch) eg_fail('no such print job');
+@@ -1161,7 +1485,10 @@
+     echo '<div>' . htmlspecialchars($r['msg']) . '</div>';
+     if (isset($r['serial'])) echo '<div class="tiny mut" style="margin-top:8px">Serial <span class="mono">' . htmlspecialchars($r['serial']) . '</span> · issued ' . gmdate('Y-m-d', (int)$r['issued'])
+         . (isset($r['when']) && $r['state'] !== 'expired' ? ' · ' . ($r['state'] === 'redeemed' ? 'redeemed ' : 'voided ') . gmdate('Y-m-d H:i', (int)$r['when']) . ' UTC' : '') . '</div>';
+-    if ($r['valid'] && !$r['by_serial']) {    // came from the QR: offer to take the value right here
++    if ($r['valid'] && !empty($r['faucet']) && bill_setting('floader') === '1') {
++        echo '<div style="margin-top:12px"><a class="btn pri" href="' . htmlspecialchars(strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?')) . '?load" style="text-decoration:none;display:inline-block">Load this bill (+' . htmlspecialchars($r['faucet']) . ' faucet) →</a></div>'
++           . '<div class="tiny mut" style="margin-top:4px">Open Load a bill on your computer, then hold the bill next to the code on the screen and scan both with your phone camera.</div>';
++    } elseif ($r['valid'] && !$r['by_serial']) {    // came from the QR: offer to take the value right here
+         echo '<div style="margin-top:12px"><button class="btn pri" id="redeemBtn" type="button">Redeem into my wallet on this site</button> <span id="redeemOut" class="tiny"></span></div>'
+            . '<div class="tiny mut" style="margin-top:4px">Only redeem a bill that was given to you. The value goes into this browser\'s wallet; withdraw it to your EVOTE address from the wallet on the main page.</div>'
+            . '<script>document.getElementById("redeemBtn").onclick=async()=>{const b=document.getElementById("redeemBtn");b.disabled=true;'
+@@ -1256,6 +1583,109 @@
+     bill_page_foot(); exit;
+ }
+ 
++/* --- Load a bill: ?load (the screen with the code) and ?load=scan (the camera, e.g. a phone) --- */
++if (isset($_GET['load'])) {
++    $scanMode = ($_GET['load'] ?? '') === 'scan';
++    bill_page_head(EG_TITLE . ' · load a bill');
++    $js = BILL_SCAN_JS . "\n" . BILL_LOAD_JS; $home = htmlspecialchars(strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?'));
++    $mode = $scanMode ? 'scan' : 'screen';
++    echo <<<HTML
++<div class="top"><h1>EVOTE <b>Load a bill</b></h1><a href="{$home}">← Bills</a></div>
++<div id="scr" class="hidden">
++ <p class="sub">Loads a printed bill - and its faucet reward - into the wallet of this browser. The camera has to see the code below and the paper bill side by side.</p>
++ <div class="grid">
++  <div class="card" style="text-align:center"><h2>Your code</h2>
++   <div id="otp" style="width:min(70vw,300px);margin:0 auto;background:#fff;padding:6px;border-radius:8px"><div class="mut tiny" style="padding:100px 0">press Start</div></div>
++   <div class="tiny mut" id="otpT" style="margin-top:6px"></div>
++   <button class="btn pri" id="start" type="button" style="margin-top:8px">Start</button></div>
++  <div class="card"><h2>How</h2>
++   <ol class="tiny" style="padding-left:18px;margin:0">
++    <li>Press Start. The code on the left changes every few seconds; it only works while this page is open.</li>
++    <li>Hold the FRONT of the printed bill flat, right next to the code (both corners of the bill with the small codes in view).</li>
++    <li>Scan both together: with a phone (open <span class="mono" id="scanUrl">…</span>) or with a webcam that can see this screen (button below).</li>
++    <li>The result shows up here; the value goes into this browser's wallet.</li></ol>
++   <div style="margin-top:10px"><button class="btn" id="here" type="button">📷 Use a camera on this computer</button></div>
++   <div id="camBox" class="hidden" style="margin-top:8px"><video id="v" playsinline muted style="width:100%;border-radius:8px;background:#000"></video><div class="tiny" id="camMsg"></div></div></div>
++ </div>
++ <div class="card"><h2>Loads <span class="tiny mut">· wallet balance <b id="bal">…</b></span></h2><div id="loads" class="tiny mut">Nothing loaded yet.</div></div>
++</div>
++<div id="scn" class="hidden">
++ <p class="sub">Point the camera at the code on the other screen with the bill held flat right next to it.</p>
++ <div class="card"><video id="v2" playsinline muted style="width:100%;border-radius:8px;background:#000;max-height:70vh"></video>
++  <div id="seen" class="tiny" style="margin-top:8px">Starting the camera…</div><div id="res"></div>
++  <div style="margin-top:8px"><button class="btn hidden" id="again" type="button">Scan another bill</button></div></div>
++</div>
++<script>
++{$js}
++const MODE = '{$mode}';
++const $ = id => document.getElementById(id);
++const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
++async function api(a, body) { const r = await fetch('?b=' + a, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{}), credentials:'same-origin'});
++  const j = await r.json().catch(() => ({ok:false, err:'bad server reply'})); if (!j.ok) throw new Error(j.err || 'failed'); return j; }
++/* the camera loop: every QR in a frame; when the screen code + a bill are in it, send that frame */
++async function camLoop(video, say, onFrame) {
++  let stream;
++  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { say('This browser has no camera access here' + (location.protocol !== 'https:' ? ' (the camera needs an https page)' : '') + '.'); return null; }
++  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } }); }
++  catch (e) { say('No camera: ' + (e.message || e)); return null; }
++  video.srcObject = stream; await video.play().catch(() => {});
++  const f = document.createElement('canvas'); let stop = false, busy = false, firstBoth = 0;
++  const tick = async () => {
++    if (stop) return;
++    if (video.videoWidth && !busy) {
++      busy = true;
++      try {
++        f.width = video.videoWidth; f.height = video.videoHeight; f.getContext('2d').drawImage(video, 0, 0);
++        const codes = await blReadAll(f);
++        const otp = codes.some(c => /^EVL1\./.test(c.t)), bill = codes.some(c => /EVB1\./.test(c.t)), sec = codes.filter(c => /^EVS1\./.test(c.t)).length;
++        say((otp ? '✓' : '·') + ' screen code   ' + (bill ? '✓' : '·') + ' bill   ' + sec + '/2 security codes');
++        if (otp && bill) {
++          if (!firstBoth) firstBoth = Date.now();
++          if (sec >= 2 || Date.now() - firstBoth > 4000) {       // old bills have no security codes: send after a few seconds anyway
++            const k = Math.min(1, 1280 / f.width), sn = document.createElement('canvas'); sn.width = Math.round(f.width * k); sn.height = Math.round(f.height * k);
++            sn.getContext('2d').drawImage(f, 0, 0, sn.width, sn.height);
++            stop = await onFrame(codes, sn.toDataURL('image/jpeg', 0.75));
++            firstBoth = 0;
++          }
++        } else firstBoth = 0;
++      } catch (e) { say(e.message || String(e)); }
++      busy = false;
++    }
++    if (!stop) setTimeout(tick, 250); else stream.getTracks().forEach(t => t.stop());
++  };
++  tick();
++  return { stop: () => { stop = true; stream.getTracks().forEach(t => t.stop()); } };
++}
++async function sendLoad(codes, snap, show) {
++  try { const r = await api('load', {codes, snap}); show('<div class="res ' + (r.status === 'loaded' ? 'ok' : 'no') + '"><div class="big">' + (r.status === 'loaded' ? '✓ Loaded' : '⏳ Held for review') + '</div>' + esc(r.msg) + '</div>'); }
++  catch (e) { show('<div class="res no"><div class="big">✗ Not loaded</div>' + esc(e.message) + '</div>'); }
++  return true;
++}
++let PAGE = null, timer = null, cam = null;      // the Load page's id, its poll timer, the camera on this computer
++if (MODE === 'scan') {
++  $('scn').classList.remove('hidden');
++  const go = () => { $('res').innerHTML = ''; $('again').classList.add('hidden');
++    camLoop($('v2'), m => $('seen').textContent = m, (codes, snap) => sendLoad(codes, snap, h => { $('res').innerHTML = h; $('again').classList.remove('hidden'); })); };
++  $('again').onclick = go; go();
++} else {
++  $('scr').classList.remove('hidden');
++  const draw = l => '<div style="padding:4px 0;border-bottom:1px solid var(--line)"><span class="pill">' + esc(l.status) + '</span> <span class="mono">' + esc(l.serial) + '</span> · ' + esc(l.msg) + '</div>';
++  async function poll() {
++    try { const r = await api('lotp', {page: PAGE}); $('otp').innerHTML = r.svg; $('otpT').textContent = 'changes in ' + r.next + ' s'; $('bal').textContent = r.balance;
++      if (r.loads.length) $('loads').innerHTML = r.loads.map(draw).join(''); timer = setTimeout(poll, 1000); }
++    catch (e) { $('otp').innerHTML = '<div class="bad tiny" style="padding:90px 10px">' + esc(e.message) + '</div>'; $('start').classList.remove('hidden'); PAGE = null; }
++  }
++  $('start').onclick = async () => { try { const r = await api('lpage'); PAGE = r.page; $('scanUrl').textContent = r.scan_url; $('start').classList.add('hidden'); clearTimeout(timer); poll(); }
++    catch (e) { $('otp').innerHTML = '<div class="bad tiny">' + esc(e.message) + '</div>'; } };
++  $('scanUrl').textContent = location.href.split('?')[0] + '?load=scan';
++  $('here').onclick = async () => { if (!PAGE) await $('start').onclick(); $('camBox').classList.remove('hidden'); if (cam) cam.stop();
++    cam = await camLoop($('v'), m => $('camMsg').textContent = m, async (codes, snap) => { await sendLoad(codes, snap, h => { $('camMsg').innerHTML = h; }); setTimeout(() => { if (cam) $('here').click(); }, 4000); return true; }); };
++}
++</script>
++HTML;
++    bill_page_foot(); exit;
++}
++
+ /* --- bill admin page: ?billadmin --- */
+ if (isset($_GET['billadmin'])) {
+     bill_page_head(EG_TITLE . ' · bill admin');
+@@ -1274,6 +1704,9 @@
+   <label>Public link printed in the QR codes (empty = automatic)</label><input id="sUrl"><div class="tiny mut" id="sAuto"></div>
+   <div class="row"><div style="flex:0 0 200px"><label>Longest "valid for" (days)</label><input id="sDays"></div><div style="flex:0 0 200px"><label>Faucet reward per bill</label><input id="sFau" placeholder="e.g. 0.1"></div><div style="flex:0 0 200px"><label>Faucet budget per day</label><input id="sFb" placeholder="e.g. 5"></div><div style="flex:0 0 200px"><label>Faucet bills / printer / day</label><input id="sFc"></div></div>
+   <div class="tiny mut">Faucet: when both the reward and the daily budget are above 0, each printed bill can carry the reward, paid by the site to whoever redeems it - never to the person who printed it (they only get the bill's own value back). Unspent faucet rewards count as owed, so the bankroll has to cover them.</div>
++  <label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:14px;color:var(--ink)"><input type="checkbox" id="sFl" style="width:auto"> Faucet rewards only through the bill loader (camera + the code on the person's screen). Off = paid on any redeem, as before.</label>
++  <label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:14px;color:var(--ink)"><input type="checkbox" id="sFs" style="width:auto"> The printer may load the faucet reward of their own bills (off = only someone else gets it; the printer gets the bill's value back)</label>
++  <div class="row"><div style="flex:0 0 260px"><label>Loads held for review (% at random)</label><input id="sRv" placeholder="0"></div><div class="tiny mut" style="align-self:flex-end">Loads that look like both codes were on one screen are always held. Held bills can't be redeemed until you approve or reject them below.</div></div>
+   <label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:14px;color:var(--ink)"><input type="checkbox" id="sPause" style="width:auto"> Pause printing</label>
+   <button class="btn" id="sSave">Save settings</button> <span id="sNote" class="tiny"></span></div>
+  <div class="card"><h2>Bill designs</h2><div class="tiny mut">Upload your own front / back image for one bill value or for all of them (wide images, roughly 2.35 : 1, e.g. 1400 x 596 px). The QR box is placed on the right of the front. Without an upload the built-in EVOTE design is used.</div>
+@@ -1284,6 +1717,9 @@
+   <div class="row"><div><label>Serial or scanned code</label><input id="fIn" class="mono"></div><div style="flex:0 0 auto"><button class="btn" id="fGo">Find</button></div></div>
+   <div id="fOut" class="tiny" style="margin-top:8px"></div>
+   <div class="row"><div><label>Reason (shown on the check page)</label><input id="vWhy" placeholder="e.g. reported lost"></div><div style="flex:0 0 auto"><label style="display:flex;gap:6px;align-items:center;text-transform:none;letter-spacing:0;font-size:14px;color:var(--ink)"><input type="checkbox" id="vRef" style="width:auto" checked> refund the printer</label></div><div style="flex:0 0 auto"><button class="btn" id="vGo">Void</button></div></div></div>
++ <div class="card"><h2>Bill loader <span class="pill" id="lRev"></span></h2><div class="tiny mut">Bills loaded with the camera. Held ones wait for you: look at the snapshot, then approve (pays the wallet), reject (the bill is unspent again) or void the bill.</div>
++  <table><thead><tr><th>#</th><th>When</th><th>Serial</th><th>Value + faucet</th><th>Wallet</th><th>Status</th><th>Flags</th><th></th></tr></thead><tbody id="lds"></tbody></table>
++  <div id="lImg" style="margin-top:8px"></div></div>
+  <div class="card"><h2>Print jobs</h2><table><thead><tr><th>#</th><th>Wallet</th><th>Value</th><th>Bills</th><th>Unspent / redeemed / void / expired</th><th>Valid until</th><th>When</th><th></th></tr></thead><tbody id="jobs"></tbody></table></div>
+  <div class="grid">
+   <div class="card"><h2>Printers (watch for faucet farming)</h2><div class="tiny mut">Bills redeemed by the printer themselves earn no faucet; many self-redeemed or never-spent faucet bills from one wallet is worth a look.</div>
+@@ -1307,6 +1743,12 @@
+   $('bank').innerHTML = s.bank.err ? '<span class="bad">'+esc(s.bank.err)+'</span>' : `Site wallet holds <b>${esc(s.bank.holdings)}</b> · owed to people (balances + unspent bills) <b>${esc(s.bank.owed)}</b> · free <b class="${s.bank.short?'bad':'good'}">${esc(s.bank.free)}</b>`;
+   $('sDen').value = s.settings.denoms; $('sMax').value = s.settings.max; $('sFee').value = s.settings.fee; $('sUrl').value = s.settings.url; $('sPause').checked = s.settings.paused;
+   $('sDays').value = s.settings.maxdays; $('sFau').value = s.settings.faucet; $('sFb').value = s.settings.fbudget; $('sFc').value = s.settings.fcap;
++  $('sFl').checked = s.loader.floader; $('sFs').checked = s.loader.fself; $('sRv').value = s.loader.freview; $('lRev').textContent = s.loader.review ? s.loader.review + ' waiting' : ''; $('lRev').style.display = s.loader.review ? '' : 'none';
++  $('lds').innerHTML = s.loads.map(x => `<tr><td>${x.id}</td><td>${when(x.ts)}</td><td class="mono">${esc(x.serial)}</td><td>${esc(x.amount)} + ${esc(x.bonus)}</td><td class="mono">${esc(x.player)}</td><td><span class="pill">${esc(x.status)}</span></td><td>${esc(x.flags)}</td>`
++    + `<td><button class="btn" data-snap="${x.id}" style="padding:2px 8px">Snapshot</button>` + (x.status === 'review' ? ` <button class="btn pri" data-lr="approve" data-id="${x.id}" style="padding:2px 8px">Approve</button> <button class="btn" data-lr="reject" data-id="${x.id}" style="padding:2px 8px">Reject</button> <button class="btn" data-lr="void" data-id="${x.id}" style="padding:2px 8px">Void bill</button>` : '') + '</td></tr>').join('') || '<tr><td colspan="8" class="mut">No loads yet.</td></tr>';
++  document.querySelectorAll('[data-snap]').forEach(b => b.onclick = async () => { try { const r = await adm('lsnap', {id:+b.dataset.snap}); $('lImg').innerHTML = '<div class="tiny mut">Load #' + b.dataset.snap + '</div><img src="' + r.img + '" style="max-width:100%;border-radius:8px">'; } catch (e) { $('lImg').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } });
++  document.querySelectorAll('[data-lr]').forEach(b => b.onclick = async () => { if (b.dataset.lr === 'void' && !confirm('Void this bill? It can never be redeemed after this.')) return;
++    try { await adm('lreview', {id:+b.dataset.id, action:b.dataset.lr}); load(); } catch (e) { $('lImg').innerHTML = '<span class="bad">' + esc(e.message) + '</span>'; } });
+   $('prn').innerHTML = s.printers.map(x => `<tr><td class="mono">${esc(x.player)}</td><td>${x.printed}</td><td>${x.faucet}</td><td>${x.by_others}</td><td>${x.by_self}</td><td>${x.unspent}</td></tr>`).join('') || '<tr><td colspan="6" class="mut">Nothing printed yet.</td></tr>';
+   $('scn').innerHTML = s.scans.map(x => `<tr><td>${when(x.ts)}</td><td class="mono">${esc(x.serial)}</td><td class="bad">${esc(x.state)}</td><td class="mono">${esc(x.ip)}</td></tr>`).join('') || '<tr><td colspan="4" class="mut">None.</td></tr>';
+   $('sAuto').textContent = 'Automatic: ' + s.settings.auto_url;
+@@ -1318,7 +1760,7 @@
+ }
+ $('go').onclick = async () => { PW = $('pw').value; try { await load(); } catch (e) { $('lerr').textContent = e.message; } };
+ $('pw').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
+-$('sSave').onclick = async () => { try { await adm('settings', {denoms:$('sDen').value, max:+$('sMax').value, fee:$('sFee').value.trim()||'0', url:$('sUrl').value.trim(), paused:$('sPause').checked, maxdays:+$('sDays').value, faucet:$('sFau').value.trim()||'0', fbudget:$('sFb').value.trim()||'0', fcap:+$('sFc').value}); $('sNote').innerHTML = '<span class="good">saved</span>'; load(); } catch (e) { $('sNote').innerHTML = '<span class="bad">'+esc(e.message)+'</span>'; } };
++$('sSave').onclick = async () => { try { await adm('settings', {denoms:$('sDen').value, max:+$('sMax').value, fee:$('sFee').value.trim()||'0', url:$('sUrl').value.trim(), paused:$('sPause').checked, maxdays:+$('sDays').value, faucet:$('sFau').value.trim()||'0', fbudget:$('sFb').value.trim()||'0', fcap:+$('sFc').value, floader:$('sFl').checked, fself:$('sFs').checked, freview:+($('sRv').value||0)}); $('sNote').innerHTML = '<span class="good">saved</span>'; load(); } catch (e) { $('sNote').innerHTML = '<span class="bad">'+esc(e.message)+'</span>'; } };
+ $('tUp').onclick = async () => { const f = $('tFile').files[0]; if (!f) return $('tNote').textContent = 'choose an image first';
+   const data = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(f); });
+   try { await adm('template', {key:$('tKey').value.trim(), side:$('tSide').value, image:data}); $('tNote').innerHTML = '<span class="good">uploaded</span>'; load(); } catch (e) { $('tNote').innerHTML = '<span class="bad">'+esc(e.message)+'</span>'; } };
+@@ -1341,6 +1783,7 @@
+ <div class="top"><div><h1>EVOTE <b>Bills</b></h1><p class="sub">Print paper EVOTE bills. Each one is signed by this site and can be checked with any phone camera.</p></div>
+ <button class="btn" id="walletBtn" type="button">◈ Wallet · <span id="bal">…</span> weight</button></div>
+ <div id="notReady" class="card hidden"><b>Printing is not open yet.</b> <span class="mut">The site admin still has to load the site wallet.</span></div>
++<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><div><b>Load a bill</b> <span class="tiny mut">Got a printed bill with a faucet reward? Hold it next to a code on your screen and scan both to load it into your wallet.</span></div><a class="btn pri" href="?load" style="text-decoration:none">Load a bill →</a></div>
+ <div class="grid">
+  <div class="card"><h2>Print bills</h2>
+   <label>Kind</label><select id="kind"><option value="site">Site bill - checked against this site (any value, valid-until, faucet)</option><option value="wallet">Cold wallet bill - real coins on the bill, works without this site (whole EVOTE)</option></select>
