@@ -20,6 +20,7 @@ const CASINO_GAMES = [   // file => [name, icon, one line]
     'roulette'  => ['Roulette',      '🎡', 'The Brass Wheel: bet the board, spin'],
     'lotto'     => ['Lottery',       '🎟️', 'Buy tickets, everyone shares the draw'],
     'racing'    => ['Horse Racing',  '🏇', 'The Brass Derby: back a horse, wind it up'],
+    'poker'     => ['Video Poker',   '🂡', 'Brass Ante: jacks or better, hold and draw'],
 ];
 $mode = eg_mode();
 $player = eg_player(true);
