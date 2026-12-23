@@ -16,11 +16,34 @@ function comb($n, $k) {
     for ($i = 1; $i <= $k; $i++) $res = $res * ($n - $i + 1) / $i;
     return $res;
 }
-function calculate_keno_mult($picks, $caught) {          // your pay table: 0.99 / probability, capped at 10,000x
-    if ($picks < 1 || $picks > 10) return 0;
-    $p = (comb(10, $caught) * comb(30, $picks - $caught)) / comb(40, $picks);
-    if ($p == 0) return 0;
-    return min(floor((0.99 / $p) * 10000) / 10000, 10000.0);
+const KENO_RTP = 0.99;        // return to player for every pick count (0.99 = 1% house edge)
+const KENO_CAP = 10000.0;     // highest multiplier
+function keno_table($picks) {  // pay table for 1-10 picks: [caught => multiplier]; catching fewer than the table pays nothing
+    static $memo = [];
+    $n = (int)$picks;
+    if ($n < 1 || $n > 10) return [];
+    if (isset($memo[$n])) return $memo[$n];
+    $P = [];
+    for ($c = 0; $c <= $n; $c++) $P[$c] = (comb(10, $c) * comb(30, $n - $c)) / comb(40, $n);
+    // lowest paying catch = the lowest at which every paying catch still returns at least 1x;
+    // each paying catch gets an equal share of the 99% return, catches above the cap pay the cap and the rest is shared out again
+    for ($t = 1; $t <= $n; $t++) {
+        $capped = [];
+        while (true) {
+            $free = []; $left = KENO_RTP;
+            for ($c = $t; $c <= $n; $c++) { if (isset($capped[$c])) $left -= $P[$c] * KENO_CAP; else $free[] = $c; }
+            $share = $left / count($free); $more = false;
+            foreach ($free as $c) if ($share / $P[$c] > KENO_CAP) { $capped[$c] = true; $more = true; }
+            if (!$more) break;
+        }
+        $m = [];
+        for ($c = $t; $c <= $n; $c++) $m[$c] = isset($capped[$c]) ? KENO_CAP : floor($share / $P[$c] * 100 + 1e-9) / 100;
+        if (min($m) >= 1) return $memo[$n] = $m;
+    }
+    return $memo[$n] = [$n => KENO_CAP];
+}
+function calculate_keno_mult($picks, $caught) {   // multiplier for one round (0 = lose)
+    return keno_table($picks)[(int)$caught] ?? 0;
 }
 
 $mode = eg_mode();
@@ -71,6 +94,10 @@ $recent_spins = null;
         .controls input { padding: 12px; font-size: 1.1em; background: #1a1a24; color: white; border: 1px solid #444; border-radius: 5px; text-align: center; width: 120px; }
         
         .picks-info { font-size: 1.1em; font-weight: bold; color: #ffcc00; }
+        #btn-clear { padding: 10px 18px; font-size: 0.9em; background: #2a2a35; color: #ddd; box-shadow: none; }
+        .paytable { text-align: center; color: #aaa; font-size: 0.95em; margin: -5px 0 15px; min-height: 1.4em; }
+        .paytable b { color: #ffcc00; }
+        .message span { margin-left: 0.35em; }
         
         .keno-board {
             display: grid;
@@ -180,10 +207,12 @@ $recent_spins = null;
         <label>Bet Amount</label>
         <input type="number" id="bet" value="10" min="1" step="1">
         <span class="picks-info">Picks: <span id="picks-count">0</span>/10</span>
+        <button id="btn-clear" type="button" onclick="clearPicks()">CLEAR</button>
         <button id="btn-play" onclick="playGame()">PLAY</button>
     </div>
     
     <div class="message" id="message">Pick up to 10 numbers and play!</div>
+    <div class="paytable" id="paytable"></div>
     
     <div class="keno-board" id="keno-board">
         <?php for($i=1; $i<=40; $i++): ?>
@@ -213,9 +242,31 @@ $recent_spins = null;
 let selectedPicks = [];
 const maxPicks = 10;
 let isAnimating = false;
+const KENO_PAYS = <?= json_encode((object)array_combine(range(1, 10), array_map('keno_table', range(1, 10)))) ?>;   // picks -> {caught: multiplier}
+
+function clearResult() {   // remove last round's colours, show the current picks again
+    document.querySelectorAll('.tile').forEach(t => {
+        t.classList.remove('hit', 'miss', 'drawn-not-selected');
+        t.classList.toggle('selected', selectedPicks.includes(+t.dataset.num));
+    });
+}
+function showPays() {
+    const el = document.getElementById('paytable'), pays = KENO_PAYS[selectedPicks.length];
+    if (!pays) { el.innerHTML = 'Pick 1-10 numbers to see what they pay'; return; }
+    el.innerHTML = 'Pays: ' + Object.keys(pays).map(c => `catch ${c} = <b>${pays[c]}x</b>`).join(' &middot; ');
+}
+function clearPicks() {
+    if (isAnimating) return;
+    selectedPicks = [];
+    clearResult();
+    document.getElementById('picks-count').innerText = '0';
+    showPays();
+}
+document.addEventListener('DOMContentLoaded', showPays);
 
 function toggleTile(num) {
     if (isAnimating) return;
+    clearResult();
     const tile = document.querySelector(`.tile[data-num="${num}"]`);
     
     const idx = selectedPicks.indexOf(num);
@@ -231,6 +282,7 @@ function toggleTile(num) {
         tile.classList.add('selected');
     }
     document.getElementById('picks-count').innerText = selectedPicks.length;
+    showPays();
 }
 
 function resetBoard() {
@@ -261,9 +313,7 @@ async function playGame() {
     document.getElementById('message').innerText = 'Drawing...';
     document.getElementById('message').className = 'message';
     
-    document.querySelectorAll('.tile').forEach(t => {
-        t.classList.remove('hit', 'miss', 'drawn-not-selected');
-    });
+    clearResult();
     
     try {
         const formData = new FormData();
