@@ -8,21 +8,44 @@ session_set_cookie_params([
 session_start();
 
 /*
-    CHANGE THIS.
-    Used for encrypting private messages and other app-level secrets.
+    Settings live in auction-settings.php next to this file. It is created on the first run with a
+    random APP_KEY (it encrypts messages and shipping addresses: keep it, back it up, never share it)
+    and a random first admin password (log in as admin with it; you must change it right away).
 */
-define('APP_KEY', 'CHANGE_ME_TO_A_LONG_RANDOM_STRING_1234567890');
+$settingsFile = __DIR__ . '/auction-settings.php';
+if (!is_file($settingsFile)) {
+    $firstPw = bin2hex(random_bytes(6));
+    $code = "<?php\n"
+        . "// auction site settings - created " . gmdate('Y-m-d H:i') . " UTC\n"
+        . "define('APP_KEY', '" . bin2hex(random_bytes(32)) . "');   // encrypts messages + addresses: KEEP IT, never share it\n"
+        . "define('APP_NAME', 'EVOTE Auctions');\n"
+        . "define('CURRENCY', 'EVOTE');\n"
+        . "define('BASE_URL', '');                 // e.g. https://auctions.example.com (used in share links; empty = this server's name)\n"
+        . "define('ADMIN_FIRST_PASSWORD', '" . $firstPw . "');   // first login as 'admin'; you must change it then\n"
+        . "define('ESCROW_AUTO_RELEASE_DAYS', 30);  // a shipped order is paid to the seller after this many days without a dispute\n";
+    if (@file_put_contents($settingsFile, $code, LOCK_EX) === false) {
+        http_response_code(500);
+        exit('Cannot create auction-settings.php: make this folder writable by PHP (the database is stored here too).');
+    }
+    @chmod($settingsFile, 0640);
+}
+require $settingsFile;
+defined('APP_NAME') || define('APP_NAME', 'EVOTE Auctions');
+defined('CURRENCY') || define('CURRENCY', 'EVOTE');
+defined('BASE_URL') || define('BASE_URL', '');
+defined('ADMIN_FIRST_PASSWORD') || define('ADMIN_FIRST_PASSWORD', '');
+defined('ESCROW_AUTO_RELEASE_DAYS') || define('ESCROW_AUTO_RELEASE_DAYS', 30);
+if (!defined('APP_KEY') || strlen((string)APP_KEY) < 32 || strpos((string)APP_KEY, 'CHANGE_ME') !== false) {
+    http_response_code(500);
+    exit('APP_KEY in auction-settings.php must be a long random value.');
+}
 
 /*
-    SQLite database file.
-    For production, put this outside the web root or block access to .sqlite files.
+    SQLite database file (the .htaccess in this folder blocks web access to it).
+    For production you can also move it outside the web root.
 */
 define('DB_FILE', __DIR__ . '/.token_auction.sqlite');
-
-define('APP_NAME', 'FakeToken Auctions');
-define('SIGNUP_BONUS', 1000.0);
 define('ADMIN_USERNAME', 'admin');
-define('ADMIN_PASSWORD', 'Admin123!'); // Change after first login in production.
 
 function db(): PDO
 {
@@ -245,7 +268,131 @@ function login_user(array $user): void
     current_user(true);
 }
 
-function add_tokens(int $userId, float $amount, string $reason, ?int $auctionId = null): void
+/* whole coins only: amounts are integers everywhere */
+function units($v): int
+{
+    $s = trim((string)$v);
+    if (!preg_match('/^\d{1,12}$/', $s)) {
+        return -1;                                   // not a whole, positive number
+    }
+    return (int)$s;
+}
+
+function money($v): string
+{
+    return number_format((int)$v) . ' ' . CURRENCY;
+}
+
+/* one transaction that takes the write lock first (two bids at the same moment are done one after
+   the other). Nested calls join the outer one. Never redirect() inside: return, then redirect. */
+function tx(callable $fn)
+{
+    static $depth = 0;
+    if ($depth > 0) {
+        return $fn();
+    }
+    $depth++;
+    db()->exec('BEGIN IMMEDIATE');
+    try {
+        $r = $fn();
+        db()->exec('COMMIT');
+        $depth--;
+        return $r;
+    } catch (Throwable $ex) {
+        db()->exec('ROLLBACK');
+        $depth--;
+        throw $ex;
+    }
+}
+
+class WalletShort extends RuntimeException {}
+
+/* ---- the wallet layer: the only code that moves money. With the Escaro API these become API calls. ----
+   hold    = coins taken from the balance and kept aside (a bid, a pledge, or a paid order in escrow)
+   release = back to the owner (outbid, pool failed, refund)
+   pay     = to someone else (the seller once the buyer has the item) */
+function wallet_balance(int $uid): int
+{
+    $r = one('SELECT tokens FROM users WHERE id = ?', [$uid]);
+    return $r ? (int)$r['tokens'] : 0;
+}
+
+function wallet_hold(int $uid, int $amount, string $kind, int $auctionId, ?int $orderId = null): int
+{
+    if ($amount <= 0) {
+        throw new RuntimeException('Amount must be positive.');
+    }
+    if (wallet_balance($uid) < $amount) {
+        throw new WalletShort('Not enough ' . CURRENCY . ' available.');
+    }
+    add_tokens($uid, -$amount, 'hold_' . $kind, $auctionId);
+    q(
+        "INSERT INTO holds (user_id, amount, kind, auction_id, order_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'held', ?)",
+        [$uid, $amount, $kind, $auctionId, $orderId, now()]
+    );
+    return (int)db()->lastInsertId();
+}
+
+function wallet_release(int $holdId, string $reason): bool
+{
+    $h = one("SELECT * FROM holds WHERE id = ? AND status = 'held'", [$holdId]);
+    if (!$h) {
+        return false;
+    }
+    $st = q("UPDATE holds SET status = 'released', settled_at = ? WHERE id = ? AND status = 'held'", [now(), $holdId]);
+    if ($st->rowCount() !== 1) {
+        return false;
+    }
+    add_tokens((int)$h['user_id'], (int)$h['amount'], $reason, (int)$h['auction_id']);
+    return true;
+}
+
+function wallet_pay(int $holdId, int $toUid, string $reason): bool
+{
+    $h = one("SELECT * FROM holds WHERE id = ? AND status = 'held'", [$holdId]);
+    if (!$h) {
+        return false;
+    }
+    $st = q("UPDATE holds SET status = 'paid', paid_to = ?, settled_at = ? WHERE id = ? AND status = 'held'", [$toUid, now(), $holdId]);
+    if ($st->rowCount() !== 1) {
+        return false;
+    }
+    add_tokens($toUid, (int)$h['amount'], $reason, (int)$h['auction_id']);
+    return true;
+}
+
+function wallet_to_escrow(int $holdId, int $orderId): void
+{
+    q("UPDATE holds SET kind = 'escrow', order_id = ? WHERE id = ? AND status = 'held'", [$orderId, $holdId]);
+    q('UPDATE orders SET hold_id = ? WHERE id = ?', [$holdId, $orderId]);
+}
+
+function wallet_held_total(int $uid): int
+{
+    $r = one("SELECT COALESCE(SUM(amount), 0) AS s FROM holds WHERE user_id = ? AND status = 'held'", [$uid]);
+    return (int)($r['s'] ?? 0);
+}
+
+function active_bid_hold(int $auctionId): ?array
+{
+    return one("SELECT * FROM holds WHERE auction_id = ? AND kind = 'bid' AND status = 'held' ORDER BY id DESC LIMIT 1", [$auctionId]);
+}
+
+/* a notice in the member's Messages (sent from the admin account) */
+function notify(int $to, string $subject, string $body): void
+{
+    $from = one("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1");
+    if (!$from || $to <= 0) {
+        return;
+    }
+    q(
+        'INSERT INTO messages (from_id, to_id, subject, body, created_at) VALUES (?, ?, ?, ?, ?)',
+        [(int)$from['id'], $to, encrypt_text($subject), encrypt_text($body), now()]
+    );
+}
+
+function add_tokens(int $userId, int $amount, string $reason, ?int $auctionId = null): void
 {
     if ($userId <= 0) {
         return;
@@ -290,16 +437,16 @@ function auction_can_bid(array $a): bool
     return auction_live($a) && $a['auction_type'] === 'standard';
 }
 
-function min_next_bid(array $a): float
+function min_next_bid(array $a): int
 {
     $row = one('SELECT COUNT(*) AS c FROM bids WHERE auction_id = ?', [$a['id']]);
     $count = (int)($row['c'] ?? 0);
 
     if ($count === 0) {
-        return (float)$a['start_price'];
+        return max(1, (int)$a['start_price']);
     }
 
-    return (float)$a['current_price'] + (float)$a['min_increment'];
+    return (int)$a['current_price'] + max(1, (int)$a['min_increment']);
 }
 
 function auction_high_bid(int $auctionId): ?array
@@ -322,7 +469,7 @@ function auction_pledged_qty(int $auctionId): int
          FROM orders
          WHERE auction_id = ?
            AND type = 'prebuy'
-           AND status IN ('pledged', 'pooled', 'shipped')",
+           AND status IN ('pledged', 'pooled', 'shipped', 'complete', 'disputed')",
         [$auctionId]
     );
 
@@ -357,10 +504,14 @@ function auction_access(array $a, ?array $u): bool
 
 function share_url(array $a): string
 {
+    if (BASE_URL !== '') {
+        return rtrim(BASE_URL, '/') . '/?a=auction&id=' . (int)$a['id'] . '&token=' . rawurlencode((string)$a['share_token']);
+    }
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $host = preg_replace('/[^A-Za-z0-9.:\-\[\]]/', '', (string)($_SERVER['HTTP_HOST'] ?? 'localhost'));
+    $dir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/');
 
-    return $scheme . '://' . $host . '/?a=auction&id=' . (int)$a['id']
+    return $scheme . '://' . $host . $dir . '/?a=auction&id=' . (int)$a['id']
         . '&token=' . rawurlencode((string)$a['share_token']);
 }
 
@@ -391,16 +542,18 @@ function insert_order(
     int $auctionId,
     int $buyerId,
     int $qty,
-    float $amount,
+    int $amount,
     string $type,
     string $status,
     ?string $shipDate = null
-): void {
+): int {
+    $saved = one('SELECT addr_enc FROM users WHERE id = ?', [$buyerId]);   // the buyer's saved shipping address
     q(
-        'INSERT INTO orders (auction_id, buyer_id, qty, amount, type, status, created_at, ship_date)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [$auctionId, $buyerId, $qty, $amount, $type, $status, now(), $shipDate]
+        'INSERT INTO orders (auction_id, buyer_id, qty, amount, type, status, created_at, ship_date, buyer_addr_enc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [$auctionId, $buyerId, $qty, $amount, $type, $status, now(), $shipDate, $saved['addr_enc'] ?? null]
     );
+    return (int)db()->lastInsertId();
 }
 
 function finalize_auction(array $a): void
@@ -409,123 +562,110 @@ function finalize_auction(array $a): void
         return;
     }
 
-    $pdo = db();
-
+    $notes = [];
     try {
-        $pdo->beginTransaction();
+        tx(function () use ($a, &$notes) {
+            $check = one('SELECT * FROM auctions WHERE id = ?', [$a['id']]);
+            if (!$check || $check['status'] !== 'active' || ts($check['ends_at']) > time()) {
+                return;
+            }
+            $a = $check;
+            $aid = (int)$a['id'];
+            $title = (string)$a['title'];
 
-        $check = one('SELECT status FROM auctions WHERE id = ?', [$a['id']]);
-        if (!$check || $check['status'] !== 'active') {
-            $pdo->commit();
-            return;
-        }
-
-        if ($a['auction_type'] === 'prebuy') {
-            $sum = one(
-                "SELECT COALESCE(SUM(qty), 0) AS qty, COALESCE(SUM(amount), 0) AS amt
-                 FROM orders
-                 WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'",
-                [$a['id']]
-            );
-
-            $qty = (int)($sum['qty'] ?? 0);
-            $amt = (float)($sum['amt'] ?? 0);
-            $need = max(1, (int)$a['min_pool_qty']);
-            $success = $qty > 0 && $qty >= $need;
-
-            if ($success) {
-                q(
-                    "UPDATE orders
-                     SET status = 'pooled'
-                     WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'",
-                    [$a['id']]
-                );
-
-                if ($amt > 0) {
-                    add_tokens((int)$a['user_id'], $amt, 'prebuy_pool_payout', (int)$a['id']);
-                }
-
-                q(
-                    "UPDATE auctions SET status = 'pooled', ends_at = ? WHERE id = ?",
-                    [now(), $a['id']]
-                );
-            } else {
-                $orders = all(
-                    "SELECT * FROM orders
-                     WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'",
-                    [$a['id']]
-                );
-
+            if ($a['auction_type'] === 'prebuy') {
+                $orders = all("SELECT * FROM orders WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'", [$aid]);
+                $qty = 0;
                 foreach ($orders as $o) {
-                    add_tokens((int)$o['buyer_id'], (float)$o['amount'], 'prebuy_refund', (int)$a['id']);
+                    $qty += (int)$o['qty'];
                 }
+                $need = max(1, (int)$a['min_pool_qty']);
 
-                q(
-                    "UPDATE orders
-                     SET status = 'refunded'
-                     WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'",
-                    [$a['id']]
-                );
-
-                q(
-                    "UPDATE auctions SET status = 'failed', ends_at = ? WHERE id = ?",
-                    [now(), $a['id']]
-                );
-            }
-        } else {
-            $bid = auction_high_bid((int)$a['id']);
-
-            if ($bid) {
-                $buyer = one('SELECT * FROM users WHERE id = ?', [(int)$bid['user_id']]);
-
-                if ($buyer && (float)$buyer['tokens'] >= (float)$bid['amount']) {
-                    add_tokens((int)$buyer['id'], -1 * (float)$bid['amount'], 'auction_payment', (int)$a['id']);
-                    add_tokens((int)$a['user_id'], (float)$bid['amount'], 'auction_sale', (int)$a['id']);
-
-                    insert_order(
-                        (int)$a['id'],
-                        (int)$buyer['id'],
-                        1,
-                        (float)$bid['amount'],
-                        'winning_bid',
-                        'paid',
-                        $a['ship_date']
-                    );
-
-                    q(
-                        "UPDATE auctions
-                         SET status = 'sold', current_price = ?, ends_at = ?
-                         WHERE id = ?",
-                        [(float)$bid['amount'], now(), $a['id']]
-                    );
+                if ($qty > 0 && $qty >= $need) {
+                    // the pool is on: every pledge stays held as that buyer's escrow until they get the item
+                    foreach ($orders as $o) {
+                        if (!empty($o['hold_id'])) {
+                            q("UPDATE holds SET kind = 'escrow' WHERE id = ? AND status = 'held'", [(int)$o['hold_id']]);
+                        } else {
+                            add_tokens((int)$a['user_id'], (int)$o['amount'], 'prebuy_pool_payout', $aid);   // a pledge from before the update
+                        }
+                        $notes[] = [(int)$o['buyer_id'], 'Pool reached: ' . $title, 'The pre-buy pool "' . $title . '" reached its minimum. Your ' . money($o['amount']) . ' stays held until you confirm you received the item (Orders page). Add your shipping address there if you have not yet.'];
+                    }
+                    q("UPDATE orders SET status = 'pooled' WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'", [$aid]);
+                    q("UPDATE auctions SET status = 'pooled', ends_at = ? WHERE id = ?", [now(), $aid]);
+                    $notes[] = [(int)$a['user_id'], 'Pool reached: ' . $title, 'Your pre-buy pool reached ' . $qty . ' units. Each buyer\'s payment is held until they confirm delivery. The pool manager page lists every order with its address.'];
                 } else {
-                    insert_order(
-                        (int)$a['id'],
-                        (int)($buyer['id'] ?? 0),
-                        1,
-                        (float)$bid['amount'],
-                        'winning_bid',
-                        'failed',
-                        $a['ship_date']
-                    );
+                    foreach ($orders as $o) {
+                        if (!empty($o['hold_id'])) {
+                            wallet_release((int)$o['hold_id'], 'prebuy_refund');
+                        } else {
+                            add_tokens((int)$o['buyer_id'], (int)$o['amount'], 'prebuy_refund', $aid);
+                        }
+                        $notes[] = [(int)$o['buyer_id'], 'Pool did not fill: ' . $title, 'The pre-buy pool "' . $title . '" did not reach its minimum. Your ' . money($o['amount']) . ' is back in your balance.'];
+                    }
+                    q("UPDATE orders SET status = 'refunded' WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'", [$aid]);
+                    q("UPDATE auctions SET status = 'failed', ends_at = ? WHERE id = ?", [now(), $aid]);
+                }
+                return;
+            }
 
-                    q(
-                        "UPDATE auctions SET status = 'ended', ends_at = ? WHERE id = ?",
-                        [now(), $a['id']]
-                    );
+            $bid = auction_high_bid($aid);
+            $hold = active_bid_hold($aid);
+
+            if ($bid && $hold && (int)$hold['user_id'] === (int)$bid['user_id']) {
+                // the winner's bid was held all along: it becomes the payment, kept until delivery
+                $orderId = insert_order($aid, (int)$bid['user_id'], 1, (int)$hold['amount'], 'winning_bid', 'paid', $a['ship_date']);
+                wallet_to_escrow((int)$hold['id'], $orderId);
+                q("UPDATE auctions SET status = 'sold', current_price = ?, ends_at = ? WHERE id = ?", [(int)$hold['amount'], now(), $aid]);
+                $notes[] = [(int)$bid['user_id'], 'You won: ' . $title, 'You won "' . $title . '" for ' . money($hold['amount']) . '. The payment is held until you confirm you received it. Add or check your shipping address on the Orders page.'];
+                $notes[] = [(int)$a['user_id'], 'Sold: ' . $title, '"' . $title . '" sold for ' . money($hold['amount']) . ' to ' . $bid['username'] . '. The buyer\'s payment is held and paid to you when they confirm delivery. Their address is on the Orders page (Sales).'];
+            } elseif ($bid) {
+                // a bid from before the update (nothing held): take it now if the coins are there
+                try {
+                    $holdId = wallet_hold((int)$bid['user_id'], (int)$bid['amount'], 'escrow', $aid);
+                    $orderId = insert_order($aid, (int)$bid['user_id'], 1, (int)$bid['amount'], 'winning_bid', 'paid', $a['ship_date']);
+                    wallet_to_escrow($holdId, $orderId);
+                    q("UPDATE auctions SET status = 'sold', current_price = ?, ends_at = ? WHERE id = ?", [(int)$bid['amount'], now(), $aid]);
+                } catch (WalletShort $ex) {
+                    insert_order($aid, (int)$bid['user_id'], 1, (int)$bid['amount'], 'winning_bid', 'failed', $a['ship_date']);
+                    q("UPDATE auctions SET status = 'ended', ends_at = ? WHERE id = ?", [now(), $aid]);
                 }
             } else {
-                q(
-                    "UPDATE auctions SET status = 'ended', ends_at = ? WHERE id = ?",
-                    [now(), $a['id']]
-                );
+                q("UPDATE auctions SET status = 'ended', ends_at = ? WHERE id = ?", [now(), $aid]);
             }
-        }
-
-        $pdo->commit();
+            foreach (all("SELECT id FROM holds WHERE auction_id = ? AND kind = 'bid' AND status = 'held'", [$aid]) as $h) {
+                wallet_release((int)$h['id'], 'auction_end_refund');   // never leave a bid hold behind
+            }
+        });
     } catch (Throwable $ex) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
+        error_log('finalize_auction ' . (int)$a['id'] . ': ' . $ex->getMessage());
+        return;
+    }
+    foreach ($notes as $n) {
+        notify($n[0], $n[1], $n[2]);
+    }
+}
+
+/* run on every page: settle auctions whose time is up, and pay out shipped orders nobody disputed */
+function sweep(): void
+{
+    foreach (all("SELECT * FROM auctions WHERE status = 'active' AND ends_at <= ? ORDER BY ends_at LIMIT 25", [now()]) as $a) {
+        finalize_auction($a);
+    }
+    $limit = gmdate('Y-m-d H:i:s', time() - (int)ESCROW_AUTO_RELEASE_DAYS * 86400);
+    foreach (all("SELECT o.*, a.user_id AS seller_id, a.title FROM orders o JOIN auctions a ON a.id = o.auction_id
+                  WHERE o.status = 'shipped' AND o.shipped_at IS NOT NULL AND o.shipped_at <= ? LIMIT 25", [$limit]) as $o) {
+        $done = tx(function () use ($o) {
+            $fresh = one("SELECT * FROM orders WHERE id = ? AND status = 'shipped'", [(int)$o['id']]);
+            if (!$fresh || empty($fresh['hold_id'])) {
+                return false;
+            }
+            wallet_pay((int)$fresh['hold_id'], (int)$o['seller_id'], 'escrow_auto_release');
+            q("UPDATE orders SET status = 'complete', received_at = ? WHERE id = ?", [now(), (int)$o['id']]);
+            return true;
+        });
+        if ($done) {
+            notify((int)$o['seller_id'], 'Paid: ' . $o['title'], 'Order #' . (int)$o['id'] . ' was shipped ' . (int)ESCROW_AUTO_RELEASE_DAYS . ' days ago with no problem reported, so its payment of ' . money($o['amount']) . ' was released to you.');
         }
     }
 }
@@ -557,8 +697,8 @@ function auction_card(array $a): void
     $live = auction_live($a);
 
     $price = $a['auction_type'] === 'prebuy'
-        ? (float)$a['prebuy_price']
-        : (float)($a['current_price'] > 0 ? $a['current_price'] : $a['start_price']);
+        ? (int)$a['prebuy_price']
+        : (int)($a['current_price'] > 0 ? $a['current_price'] : $a['start_price']);
 
     if ($live) {
         $status = 'Live';
@@ -590,7 +730,7 @@ function auction_card(array $a): void
         </div>
 
         <div class="meta">
-            <strong><?= number_format($price, 0) ?></strong> tokens
+            <strong><?= e(money($price)) ?></strong>
         </div>
 
         <div class="meta">
@@ -810,9 +950,12 @@ th {
         <?php endif; ?>
 
         <span class="spacer"></span>
-        <span title="Fake token balance">
+        <span title="Available balance (held = in bids, pledges and payments waiting for delivery)">
             <?= e($u['username']) ?> |
-            <?= number_format((float)$u['tokens'], 0) ?> tokens
+            <?= e(money($u['tokens'])) ?>
+            <?php $heldNow = wallet_held_total((int)$u['id']); if ($heldNow > 0): ?>
+                <span class="small">(+<?= e(number_format($heldNow)) ?> held)</span>
+            <?php endif; ?>
         </span>
 
         <form method="post" action="?a=logout" class="inline">
@@ -942,6 +1085,42 @@ function init_db(): void
         )"
     );
 
+    db()->exec(
+        "CREATE TABLE IF NOT EXISTS holds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            auction_id INTEGER NOT NULL,
+            order_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'held',
+            paid_to INTEGER,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            settled_at TEXT
+        )"
+    );
+    db()->exec('CREATE INDEX IF NOT EXISTS idx_holds_auction ON holds(auction_id, status)');
+    db()->exec('CREATE INDEX IF NOT EXISTS idx_holds_user ON holds(user_id, status)');
+
+    // columns added by the update (an existing database gets them on the first page load)
+    $cols = function (string $t): array {
+        return array_column(all('PRAGMA table_info(' . $t . ')'), 'name');
+    };
+    $add = function (string $t, string $col, string $def) use ($cols): void {
+        if (!in_array($col, $cols($t), true)) {
+            db()->exec("ALTER TABLE $t ADD COLUMN $col $def");
+        }
+    };
+    $add('users', 'addr_enc', 'TEXT');
+    $add('users', 'must_change_pw', 'INTEGER NOT NULL DEFAULT 0');
+    $add('orders', 'hold_id', 'INTEGER');
+    $add('orders', 'buyer_addr_enc', 'TEXT');
+    $add('orders', 'seller_addr_enc', 'TEXT');
+    $add('orders', 'tracking_enc', 'TEXT');
+    $add('orders', 'shipped_at', 'TEXT');
+    $add('orders', 'received_at', 'TEXT');
+    $add('orders', 'dispute_enc', 'TEXT');
+
     db()->exec('CREATE INDEX IF NOT EXISTS idx_auctions_user ON auctions(user_id)');
     db()->exec('CREATE INDEX IF NOT EXISTS idx_auctions_category ON auctions(category_id)');
     db()->exec('CREATE INDEX IF NOT EXISTS idx_auctions_status ON auctions(status)');
@@ -959,27 +1138,82 @@ function init_db(): void
     }
 
     if (!one('SELECT id FROM users LIMIT 1')) {
+        if (strlen((string)ADMIN_FIRST_PASSWORD) < 8) {
+            http_response_code(500);
+            exit('Set ADMIN_FIRST_PASSWORD (8+ characters) in auction-settings.php for the first admin login.');
+        }
         q(
-            "INSERT INTO users (username, email, pass, role, tokens, bio, created_at)
-             VALUES (?, ?, ?, 'admin', 0, 'Site administrator', ?)",
+            "INSERT INTO users (username, email, pass, role, tokens, bio, created_at, must_change_pw)
+             VALUES (?, ?, ?, 'admin', 0, 'Site administrator', ?, 1)",
             [
                 ADMIN_USERNAME,
                 'admin@example.invalid',
-                password_hash(ADMIN_PASSWORD, PASSWORD_DEFAULT),
+                password_hash((string)ADMIN_FIRST_PASSWORD, PASSWORD_DEFAULT),
                 now(),
             ]
         );
-
-        $adminId = (int)db()->lastInsertId();
-        add_tokens($adminId, 100000.0, 'admin_seed');
+    }
+    // an admin still on the old built-in password must change it at the next login
+    foreach (all("SELECT id, pass FROM users WHERE role = 'admin' AND must_change_pw = 0") as $ad) {
+        if (password_verify('Admin123!', (string)$ad['pass'])) {
+            q('UPDATE users SET must_change_pw = 1 WHERE id = ?', [(int)$ad['id']]);
+        }
     }
 }
 
 init_db();
+sweep();
 
 $action = $_GET['a'] ?? 'home';
 
+$me0 = current_user();
+if ($me0 && (int)($me0['must_change_pw'] ?? 0) === 1 && !in_array($action, ['password', 'logout'], true)) {
+    flash('Please choose a new password before going on.', 'error');
+    redirect('?a=password');
+}
+
 switch ($action) {
+    case 'password':
+        $u = require_login();
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            $old = (string)($_POST['old'] ?? '');
+            $new = (string)($_POST['new'] ?? '');
+            $confirm = (string)($_POST['confirm'] ?? '');
+            if (!password_verify($old, (string)$u['pass'])) {
+                flash('Your current password is not right.', 'error');
+            } elseif (strlen($new) < 10) {
+                flash('The new password needs at least 10 characters.', 'error');
+            } elseif ($new !== $confirm) {
+                flash('The two new passwords are not the same.', 'error');
+            } elseif ($new === $old || $new === 'Admin123!' || $new === (string)ADMIN_FIRST_PASSWORD) {
+                flash('Choose a password different from the old one.', 'error');
+            } else {
+                q('UPDATE users SET pass = ?, must_change_pw = 0 WHERE id = ?', [password_hash($new, PASSWORD_DEFAULT), $u['id']]);
+                session_regenerate_id(true);
+                flash('Password changed.');
+                redirect('?a=home');
+            }
+        }
+        render_header('Change password');
+        ?>
+        <div class="panel-box" style="max-width:520px;">
+            <h1>Change password</h1>
+            <form method="post" action="?a=password">
+                <?= csrf_field() ?>
+                <label>Current password</label>
+                <input type="password" name="old" required>
+                <label>New password (10+ characters)</label>
+                <input type="password" name="new" required>
+                <label>New password again</label>
+                <input type="password" name="confirm" required>
+                <br><br>
+                <button type="submit">Change password</button>
+            </form>
+        </div>
+        <?php
+        render_footer();
+        break;
+
     case 'signup':
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $username = trim((string)($_POST['username'] ?? ''));
@@ -1030,12 +1264,12 @@ switch ($action) {
                 );
 
                 $uid = (int)db()->lastInsertId();
-                add_tokens($uid, SIGNUP_BONUS, 'signup_bonus');
 
+                session_regenerate_id(true);
                 $_SESSION['uid'] = $uid;
                 current_user(true);
 
-                flash('Account created. You received ' . number_format(SIGNUP_BONUS) . ' fake tokens.');
+                flash('Account created.');
                 redirect('?a=home');
             }
         }
@@ -1179,16 +1413,21 @@ switch ($action) {
             }
 
             if ($type === 'standard') {
-                $startPrice = (float)($_POST['start_price'] ?? 0);
-                $minIncrement = (float)($_POST['min_increment'] ?? 1);
-                $buyNowPrice = (float)($_POST['buy_now_price'] ?? 0);
+                $startPrice = units($_POST['start_price'] ?? '');
+                $minIncrement = units($_POST['min_increment'] ?? '1');
+                $buyNowRaw = trim((string)($_POST['buy_now_price'] ?? ''));
+                $buyNowPrice = $buyNowRaw === '' ? 0 : units($buyNowRaw);
 
-                if ($startPrice < 0) {
-                    $errors[] = 'Starting price cannot be negative.';
+                if ($startPrice < 1) {
+                    $errors[] = 'Starting price must be a whole number of ' . CURRENCY . ', at least 1.';
                 }
 
-                if ($minIncrement <= 0) {
-                    $errors[] = 'Minimum bid increment must be greater than zero.';
+                if ($minIncrement < 1) {
+                    $errors[] = 'Minimum bid increment must be a whole number, at least 1.';
+                }
+
+                if ($buyNowPrice < 0) {
+                    $errors[] = 'Buy It Now price must be a whole number, or left blank.';
                 }
 
                 if ($buyNowPrice > 0 && $buyNowPrice <= $startPrice) {
@@ -1200,14 +1439,14 @@ switch ($action) {
 
                 $qtyTotal = 1;
                 $minPoolQty = 0;
-                $prebuyPrice = 0.0;
+                $prebuyPrice = 0;
             } else {
-                $prebuyPrice = (float)($_POST['prebuy_price'] ?? 0);
+                $prebuyPrice = units($_POST['prebuy_price'] ?? '');
                 $qtyTotal = (int)($_POST['qty_total'] ?? 1);
                 $minPoolQty = (int)($_POST['min_pool_qty'] ?? 1);
 
-                if ($prebuyPrice <= 0) {
-                    $errors[] = 'Prebuy price must be greater than zero.';
+                if ($prebuyPrice < 1) {
+                    $errors[] = 'Prebuy price must be a whole number of ' . CURRENCY . ', at least 1.';
                 }
 
                 if ($qtyTotal < 1) {
@@ -1222,10 +1461,10 @@ switch ($action) {
                     $errors[] = 'Prebuy auctions need a planned ship date.';
                 }
 
-                $startPrice = 0.0;
-                $minIncrement = 0.0;
+                $startPrice = 0;
+                $minIncrement = 0;
                 $buyNowPrice = null;
-                $currentPrice = 0.0;
+                $currentPrice = 0;
             }
 
             if ($errors) {
@@ -1325,19 +1564,19 @@ switch ($action) {
                     <div>
                         <h3>Standard auction fields</h3>
 
-                        <label>Starting price, tokens</label>
-                        <input type="number" step="0.01" name="start_price" value="1">
+                        <label>Starting price, <?= e(CURRENCY) ?></label>
+                        <input type="number" step="1" min="1" name="start_price" value="1">
 
                         <label>Minimum bid increment</label>
-                        <input type="number" step="0.01" name="min_increment" value="1">
+                        <input type="number" step="1" min="1" name="min_increment" value="1">
 
                         <label>Buy It Now price, optional</label>
-                        <input type="number" step="0.01" name="buy_now_price" value="">
+                        <input type="number" step="1" min="1" name="buy_now_price" value="">
 
                         <h3>Prebuy fields</h3>
 
-                        <label>Prebuy price per unit, tokens</label>
-                        <input type="number" step="0.01" name="prebuy_price" value="0">
+                        <label>Prebuy price per unit, <?= e(CURRENCY) ?></label>
+                        <input type="number" step="1" min="1" name="prebuy_price" value="1">
 
                         <label>Total quantity</label>
                         <input type="number" name="qty_total" value="1">
@@ -1414,129 +1653,154 @@ switch ($action) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($do === 'bid') {
                 $u = require_login();
-
-                if (!auction_can_bid($a)) {
-                    flash('This auction is not open for bids.', 'error');
-                } elseif ((int)$u['id'] === (int)$a['user_id']) {
-                    flash('You cannot bid on your own auction.', 'error');
-                } else {
-                    $amount = (float)($_POST['amount'] ?? 0);
-                    $min = min_next_bid($a);
-
-                    if ($amount < $min) {
-                        flash('Minimum bid is ' . number_format($min, 2) . ' tokens.', 'error');
-                    } elseif ((float)$u['tokens'] < $amount) {
-                        flash('You do not have enough fake tokens to cover this bid.', 'error');
-                    } else {
-                        q(
-                            'INSERT INTO bids (auction_id, user_id, amount, created_at)
-                             VALUES (?, ?, ?, ?)',
-                            [$a['id'], $u['id'], $amount, now()]
-                        );
-
+                $outbid = null;
+                try {
+                    $err = tx(function () use ($a, $u, &$outbid) {
+                        $a = one('SELECT * FROM auctions WHERE id = ?', [$a['id']]);     // fresh, under the lock
+                        if (!$a || !auction_can_bid($a)) {
+                            return 'This auction is not open for bids.';
+                        }
+                        if ((int)$u['id'] === (int)$a['user_id']) {
+                            return 'You cannot bid on your own auction.';
+                        }
+                        $amount = units($_POST['amount'] ?? '');
+                        $min = min_next_bid($a);
+                        if ($amount < $min) {
+                            return 'Minimum bid is ' . money($min) . ' (whole coins).';
+                        }
+                        $prev = active_bid_hold((int)$a['id']);
+                        $mine = $prev && (int)$prev['user_id'] === (int)$u['id'] ? (int)$prev['amount'] : 0;
+                        if (wallet_balance((int)$u['id']) + $mine < $amount) {
+                            return 'You need ' . money($amount) . ' available to bid that (your bid is held until someone outbids you).';
+                        }
+                        if ($prev) {
+                            wallet_release((int)$prev['id'], $mine ? 'bid_raised' : 'outbid_refund');
+                            if (!$mine) {
+                                $outbid = [(int)$prev['user_id'], (int)$prev['amount']];
+                            }
+                        }
+                        wallet_hold((int)$u['id'], $amount, 'bid', (int)$a['id']);
+                        q('INSERT INTO bids (auction_id, user_id, amount, created_at) VALUES (?, ?, ?, ?)', [$a['id'], $u['id'], $amount, now()]);
                         q('UPDATE auctions SET current_price = ? WHERE id = ?', [$amount, $a['id']]);
-
-                        flash('Bid placed.');
-                        redirect('?a=auction&id=' . (int)$a['id']);
+                        return '';
+                    });
+                } catch (WalletShort $ex) {
+                    $err = $ex->getMessage();
+                }
+                if ($err !== '') {
+                    flash($err, 'error');
+                } else {
+                    if ($outbid) {
+                        notify($outbid[0], 'Outbid: ' . $a['title'], 'Someone bid more on "' . $a['title'] . '". Your ' . money($outbid[1]) . ' is back in your balance. Auction: ?a=auction&id=' . (int)$a['id']);
                     }
+                    flash('Bid placed. The amount is held from your balance until someone outbids you.');
+                    redirect('?a=auction&id=' . (int)$a['id']);
                 }
             }
 
             if ($do === 'buy_now') {
                 $u = require_login();
-
-                if (!auction_live($a) || $a['auction_type'] !== 'standard') {
-                    flash('This auction is not available for Buy It Now.', 'error');
-                } elseif (empty($a['buy_now_price'])) {
-                    flash('This auction has no Buy It Now price.', 'error');
-                } elseif ((int)$u['id'] === (int)$a['user_id']) {
-                    flash('You cannot buy your own auction.', 'error');
-                } elseif ((float)$u['tokens'] < (float)$a['buy_now_price']) {
-                    flash('You do not have enough tokens.', 'error');
-                } else {
-                    $pdo = db();
-
-                    try {
-                        $pdo->beginTransaction();
-
-                        add_tokens((int)$u['id'], -1 * (float)$a['buy_now_price'], 'buy_now_payment', (int)$a['id']);
-                        add_tokens((int)$a['user_id'], (float)$a['buy_now_price'], 'buy_now_sale', (int)$a['id']);
-
-                        insert_order(
-                            (int)$a['id'],
-                            (int)$u['id'],
-                            1,
-                            (float)$a['buy_now_price'],
-                            'buy_now',
-                            'paid',
-                            $a['ship_date']
-                        );
-
-                        q(
-                            "UPDATE auctions
-                             SET status = 'sold', current_price = ?, ends_at = ?
-                             WHERE id = ?",
-                            [(float)$a['buy_now_price'], now(), $a['id']]
-                        );
-
-                        $pdo->commit();
-
-                        flash('Purchase complete.');
-                        redirect('?a=orders');
-                    } catch (Throwable $ex) {
-                        if ($pdo->inTransaction()) {
-                            $pdo->rollBack();
+                $outbid = null;
+                try {
+                    $err = tx(function () use ($a, $u, &$outbid) {
+                        $a = one('SELECT * FROM auctions WHERE id = ?', [$a['id']]);
+                        if (!$a || !auction_live($a) || $a['auction_type'] !== 'standard') {
+                            return 'This auction is not available for Buy It Now.';
                         }
-                        flash('Purchase failed.', 'error');
+                        if (empty($a['buy_now_price'])) {
+                            return 'This auction has no Buy It Now price.';
+                        }
+                        if ((int)$u['id'] === (int)$a['user_id']) {
+                            return 'You cannot buy your own auction.';
+                        }
+                        $price = (int)$a['buy_now_price'];
+                        $prev = active_bid_hold((int)$a['id']);
+                        $mine = $prev && (int)$prev['user_id'] === (int)$u['id'] ? (int)$prev['amount'] : 0;
+                        if (wallet_balance((int)$u['id']) + $mine < $price) {
+                            return 'You need ' . money($price) . ' available.';
+                        }
+                        if ($prev) {
+                            wallet_release((int)$prev['id'], $mine ? 'bid_replaced_by_buy_now' : 'outbid_refund');
+                            if (!$mine) {
+                                $outbid = [(int)$prev['user_id'], (int)$prev['amount']];
+                            }
+                        }
+                        $holdId = wallet_hold((int)$u['id'], $price, 'escrow', (int)$a['id']);
+                        $orderId = insert_order((int)$a['id'], (int)$u['id'], 1, $price, 'buy_now', 'paid', $a['ship_date']);
+                        wallet_to_escrow($holdId, $orderId);
+                        q("UPDATE auctions SET status = 'sold', current_price = ?, ends_at = ? WHERE id = ?", [$price, now(), $a['id']]);
+                        return '';
+                    });
+                } catch (WalletShort $ex) {
+                    $err = $ex->getMessage();
+                }
+                if ($err !== '') {
+                    flash($err, 'error');
+                } else {
+                    if ($outbid) {
+                        notify($outbid[0], 'Sold to Buy It Now: ' . $a['title'], 'Someone bought "' . $a['title'] . '" with Buy It Now. Your bid of ' . money($outbid[1]) . ' is back in your balance.');
                     }
+                    notify((int)$a['user_id'], 'Sold: ' . $a['title'], '"' . $a['title'] . '" was bought with Buy It Now for ' . money($a['buy_now_price']) . '. The payment is held and paid to you when the buyer confirms delivery. Their address is on the Orders page (Sales).');
+                    flash('Purchase complete. Your payment is held until you confirm you received the item. Check your shipping address below.');
+                    redirect('?a=orders');
                 }
             }
 
             if ($do === 'prebuy_buy') {
                 $u = require_login();
-
-                if (!auction_live($a) || $a['auction_type'] !== 'prebuy') {
-                    flash('This prebuy pool is not open.', 'error');
-                } elseif ((int)$u['id'] === (int)$a['user_id']) {
-                    flash('You cannot buy your own prebuy pool.', 'error');
-                } else {
-                    $qty = (int)($_POST['qty'] ?? 1);
-                    $remaining = (int)$a['qty_total'] - auction_pledged_qty((int)$a['id']);
-                    $amount = $qty * (float)$a['prebuy_price'];
-
-                    if ($qty < 1 || $qty > $remaining) {
-                        flash('Invalid quantity. Remaining: ' . max(0, $remaining), 'error');
-                    } elseif ((float)$u['tokens'] < $amount) {
-                        flash('You do not have enough tokens.', 'error');
-                    } else {
-                        $pdo = db();
-
-                        try {
-                            $pdo->beginTransaction();
-
-                            add_tokens((int)$u['id'], -1 * $amount, 'prebuy_pledge', (int)$a['id']);
-
-                            insert_order(
-                                (int)$a['id'],
-                                (int)$u['id'],
-                                $qty,
-                                $amount,
-                                'prebuy',
-                                'pledged',
-                                $a['ship_date']
-                            );
-
-                            $pdo->commit();
-
-                            flash('Prebuy pledge recorded.');
-                            redirect('?a=auction&id=' . (int)$a['id']);
-                        } catch (Throwable $ex) {
-                            if ($pdo->inTransaction()) {
-                                $pdo->rollBack();
-                            }
-                            flash('Prebuy pledge failed.', 'error');
+                try {
+                    $err = tx(function () use ($a, $u) {
+                        $a = one('SELECT * FROM auctions WHERE id = ?', [$a['id']]);
+                        if (!$a || !auction_live($a) || $a['auction_type'] !== 'prebuy') {
+                            return 'This prebuy pool is not open.';
                         }
+                        if ((int)$u['id'] === (int)$a['user_id']) {
+                            return 'You cannot buy your own prebuy pool.';
+                        }
+                        $qty = units($_POST['qty'] ?? '');
+                        $remaining = (int)$a['qty_total'] - auction_pledged_qty((int)$a['id']);
+                        if ($qty < 1 || $qty > $remaining) {
+                            return 'Invalid quantity. Remaining: ' . max(0, $remaining);
+                        }
+                        $amount = $qty * (int)$a['prebuy_price'];
+                        $holdId = wallet_hold((int)$u['id'], $amount, 'pledge', (int)$a['id']);
+                        $orderId = insert_order((int)$a['id'], (int)$u['id'], $qty, $amount, 'prebuy', 'pledged', $a['ship_date']);
+                        q('UPDATE holds SET order_id = ? WHERE id = ?', [$orderId, $holdId]);
+                        q('UPDATE orders SET hold_id = ? WHERE id = ?', [$holdId, $orderId]);
+                        return '';
+                    });
+                } catch (WalletShort $ex) {
+                    $err = $ex->getMessage();
+                }
+                if ($err !== '') {
+                    flash($err, 'error');
+                } else {
+                    flash('Pledge recorded. The amount is held: you get it back if the pool does not fill, or you can withdraw while it is open.');
+                    redirect('?a=auction&id=' . (int)$a['id']);
+                }
+            }
+
+            if ($do === 'unpledge') {
+                $u = require_login();
+                $err = tx(function () use ($a, $u) {
+                    $a = one('SELECT * FROM auctions WHERE id = ?', [$a['id']]);
+                    if (!$a || !auction_live($a) || $a['auction_type'] !== 'prebuy') {
+                        return 'The pool is closed: pledges can only be withdrawn while it is open.';
                     }
+                    $o = one("SELECT * FROM orders WHERE id = ? AND auction_id = ? AND buyer_id = ? AND type = 'prebuy' AND status = 'pledged'",
+                        [(int)($_POST['order_id'] ?? 0), $a['id'], $u['id']]);
+                    if (!$o || empty($o['hold_id'])) {
+                        return 'Pledge not found.';
+                    }
+                    wallet_release((int)$o['hold_id'], 'pledge_withdrawn');
+                    q("UPDATE orders SET status = 'withdrawn' WHERE id = ?", [$o['id']]);
+                    return '';
+                });
+                if ($err !== '') {
+                    flash($err, 'error');
+                } else {
+                    flash('Pledge withdrawn. The amount is back in your balance.');
+                    redirect('?a=auction&id=' . (int)$a['id']);
                 }
             }
 
@@ -1707,6 +1971,10 @@ switch ($action) {
                     </div>
                 <?php endif; ?>
 
+                <?php if ($isOwner): ?>
+                    <p><a href="?a=pool&id=<?= (int)$a['id'] ?>"><?= $a['auction_type'] === 'prebuy' ? 'Pool manager' : 'Orders for this auction' ?></a>: buyers, quantities, addresses, shipping, CSV.</p>
+                <?php endif; ?>
+
                 <?php if ($isOwner && auction_live($a)): ?>
                     <form method="post" action="?a=auction&id=<?= (int)$a['id'] ?>">
                         <?= csrf_field() ?>
@@ -1736,18 +2004,18 @@ switch ($action) {
 
                     <div class="meta">
                         Current price:
-                        <strong><?= number_format((float)$a['current_price'], 2) ?></strong> tokens
+                        <strong><?= e(money($a['current_price'])) ?></strong>
                     </div>
 
                     <div class="meta">
                         Minimum next bid:
-                        <strong><?= number_format(min_next_bid($a), 2) ?></strong> tokens
+                        <strong><?= e(money(min_next_bid($a))) ?></strong>
                     </div>
 
                     <?php if (!empty($a['buy_now_price'])): ?>
                         <div class="meta">
                             Buy It Now:
-                            <strong><?= number_format((float)$a['buy_now_price'], 2) ?></strong> tokens
+                            <strong><?= e(money($a['buy_now_price'])) ?></strong>
                         </div>
                     <?php endif; ?>
 
@@ -1758,7 +2026,8 @@ switch ($action) {
                                 <input type="hidden" name="action" value="bid">
 
                                 <label>Bid amount</label>
-                                <input type="number" step="0.01" name="amount" value="<?= e((string)min_next_bid($a)) ?>" required>
+                                <input type="number" step="1" min="<?= (int)min_next_bid($a) ?>" name="amount" value="<?= (int)min_next_bid($a) ?>" required>
+                                <div class="field-note">Your bid is held from your balance until someone outbids you (then it comes straight back).</div>
 
                                 <br><br>
                                 <button type="submit">Place Bid</button>
@@ -1769,7 +2038,7 @@ switch ($action) {
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="action" value="buy_now">
                                     <br>
-                                    <button class="secondary" onclick="return confirm('Buy it now for <?= e(number_format((float)$a['buy_now_price'], 2)) ?> tokens?')">
+                                    <button class="secondary" onclick="return confirm('Buy it now for <?= e(money($a['buy_now_price'])) ?>? The payment is held until you confirm delivery.')">
                                         Buy It Now
                                     </button>
                                 </form>
@@ -1790,7 +2059,7 @@ switch ($action) {
                             <?php foreach ($bids as $bid): ?>
                                 <tr>
                                     <td><?= e($bid['username']) ?></td>
-                                    <td><?= number_format((float)$bid['amount'], 2) ?></td>
+                                    <td><?= e(money($bid['amount'])) ?></td>
                                     <td><?= e($bid['created_at']) ?> UTC</td>
                                 </tr>
                             <?php endforeach; ?>
@@ -1803,7 +2072,7 @@ switch ($action) {
 
                     <div class="meta">
                         Price per unit:
-                        <strong><?= number_format((float)$a['prebuy_price'], 2) ?></strong> tokens
+                        <strong><?= e(money($a['prebuy_price'])) ?></strong>
                     </div>
 
                     <div class="meta">
@@ -1821,6 +2090,23 @@ switch ($action) {
                     <div class="meta">
                         Minimum needed to pool: <strong><?= (int)$a['min_pool_qty'] ?></strong>
                     </div>
+
+                    <?php if ($u): ?>
+                        <?php $myPledges = all("SELECT * FROM orders WHERE auction_id = ? AND buyer_id = ? AND type = 'prebuy' AND status IN ('pledged','pooled','shipped','complete','disputed') ORDER BY id", [$a['id'], $u['id']]); ?>
+                        <?php foreach ($myPledges as $mp): ?>
+                            <div class="meta">
+                                Your pledge: <?= (int)$mp['qty'] ?> for <strong><?= e(money($mp['amount'])) ?></strong> (<?= e($mp['status']) ?>)
+                                <?php if ($mp['status'] === 'pledged' && auction_live($a)): ?>
+                                    <form method="post" action="?a=auction&id=<?= (int)$a['id'] ?>" class="inline">
+                                        <?= csrf_field() ?>
+                                        <input type="hidden" name="action" value="unpledge">
+                                        <input type="hidden" name="order_id" value="<?= (int)$mp['id'] ?>">
+                                        <button class="secondary" type="submit">Withdraw</button>
+                                    </form>
+                                <?php endif; ?>
+                            </div>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
 
                     <?php if (auction_live($a) && !$isOwner && $remaining > 0): ?>
                         <?php if ($u): ?>
@@ -1859,11 +2145,11 @@ switch ($action) {
                 <div class="panel-box">
                     <h3>Status</h3>
                     <p class="small">
-                        Standard auctions settle when time expires or when ended early.
-                        If there is a high bid, the winner pays tokens and an order is created.
+                        Bids are held from the bidder's balance; when someone bids more, the previous bid comes back at once.
+                        When the auction ends, the winning bid becomes the payment. It is held until the buyer confirms delivery, then paid to the seller.
                     </p>
                     <p class="small">
-                        Prebuy pools refund pledges automatically if the minimum pool quantity is not met.
+                        Prebuy pledges are held too. If the minimum is not reached, everyone gets their coins back; if it is, each payment is held until that buyer has the item.
                     </p>
                 </div>
             </div>
@@ -2002,8 +2288,15 @@ switch ($action) {
         if ($do === 'rate') {
             $me = require_login();
 
+            $traded = one(
+                "SELECT o.id FROM orders o JOIN auctions a ON a.id = o.auction_id
+                 WHERE o.status = 'complete' AND ((o.buyer_id = ? AND a.user_id = ?) OR (o.buyer_id = ? AND a.user_id = ?)) LIMIT 1",
+                [$me['id'], $profile['id'], $profile['id'], $me['id']]
+            );
             if ((int)$me['id'] === (int)$profile['id']) {
                 flash('You cannot rate yourself.', 'error');
+            } elseif (!$traded) {
+                flash('You can rate a member after a completed order with them.', 'error');
             } else {
                 $stars = (int)($_POST['stars'] ?? 0);
                 $comment = trim((string)($_POST['comment'] ?? ''));
@@ -2038,7 +2331,7 @@ switch ($action) {
         $stats = rating_stats((int)$profile['id']);
 
         $activeAuctions = all(
-            "SELECT a.*, c.name AS category
+            "SELECT a.*, c.name AS category, (SELECT username FROM users WHERE id = a.user_id) AS seller
              FROM auctions a
              LEFT JOIN categories c ON c.id = a.category_id
              WHERE a.user_id = ? AND a.status = 'active' AND a.ends_at > ?
@@ -2048,7 +2341,7 @@ switch ($action) {
         );
 
         $endedAuctions = all(
-            "SELECT a.*, c.name AS category
+            "SELECT a.*, c.name AS category, (SELECT username FROM users WHERE id = a.user_id) AS seller
              FROM auctions a
              LEFT JOIN categories c ON c.id = a.category_id
              WHERE a.user_id = ?
@@ -2353,106 +2646,333 @@ switch ($action) {
         $tab = ($_GET['tab'] ?? 'purchases') === 'sales' ? 'sales' : 'purchases';
         $do = (string)($_POST['action'] ?? '');
 
-        if ($do === 'mark_shipped') {
-            $orderId = (int)($_POST['order_id'] ?? 0);
+        if ($do === 'save_default_address') {
+            $addr = trim((string)($_POST['address'] ?? ''));
+            q('UPDATE users SET addr_enc = ? WHERE id = ?', [$addr === '' ? null : encrypt_text(mb_substr($addr, 0, 600)), $u['id']]);
+            flash($addr === '' ? 'Saved address removed.' : 'Saved. New orders get this address automatically.');
+            redirect('?a=orders&tab=' . $tab);
+        }
 
+        if ($do !== '') {
+            $orderId = (int)($_POST['order_id'] ?? 0);
             $order = one(
-                'SELECT o.*, a.user_id AS seller_id
-                 FROM orders o
-                 JOIN auctions a ON a.id = o.auction_id
+                'SELECT o.*, a.user_id AS seller_id, a.title
+                 FROM orders o JOIN auctions a ON a.id = o.auction_id
                  WHERE o.id = ?',
                 [$orderId]
             );
+            $isBuyer = $order && (int)$order['buyer_id'] === (int)$u['id'];
+            $isSeller = $order && (int)$order['seller_id'] === (int)$u['id'];
+            $open = $order && in_array($order['status'], ['paid', 'pooled', 'shipped'], true);
+            $msg = 'You cannot do that on this order.';
+            $ok = false;
+            $notice = null;
 
-            if ($order && ((int)$order['seller_id'] === (int)$u['id'] || $u['role'] === 'admin')) {
-                q("UPDATE orders SET status = 'shipped' WHERE id = ?", [$orderId]);
-                flash('Order marked as shipped.');
-                redirect('?a=orders&tab=' . $tab);
-            } else {
-                flash('You cannot update that order.', 'error');
+            if ($order && $do === 'set_address' && ($isBuyer || $isSeller) && !in_array($order['status'], ['refunded', 'withdrawn', 'failed'], true)) {
+                $addr = trim((string)($_POST['address'] ?? ''));
+                $col = $isBuyer ? 'buyer_addr_enc' : 'seller_addr_enc';
+                q("UPDATE orders SET $col = ? WHERE id = ?", [$addr === '' ? null : encrypt_text(mb_substr($addr, 0, 600)), $orderId]);
+                if ($isBuyer && !empty($_POST['save_default'])) {
+                    q('UPDATE users SET addr_enc = ? WHERE id = ?', [$addr === '' ? null : encrypt_text(mb_substr($addr, 0, 600)), $u['id']]);
+                }
+                $ok = true; $msg = 'Address saved. Only the buyer and the seller of this order can see it.';
+                $notice = [$isBuyer ? (int)$order['seller_id'] : (int)$order['buyer_id'], 'Address added: ' . $order['title'],
+                    ($isBuyer ? 'The buyer' : 'The seller') . ' added an address to order #' . $orderId . ' ("' . $order['title'] . '"). See it on the Orders page.'];
+            } elseif ($order && $do === 'mark_shipped' && ($isSeller || $u['role'] === 'admin') && in_array($order['status'], ['paid', 'pooled'], true)) {
+                $note = trim((string)($_POST['tracking'] ?? ''));
+                q("UPDATE orders SET status = 'shipped', shipped_at = ?, tracking_enc = ? WHERE id = ?",
+                    [now(), $note === '' ? null : encrypt_text(mb_substr($note, 0, 300)), $orderId]);
+                $ok = true; $msg = 'Marked as shipped. You are paid when the buyer confirms (or after ' . (int)ESCROW_AUTO_RELEASE_DAYS . ' days without a problem report).';
+                $notice = [(int)$order['buyer_id'], 'Shipped: ' . $order['title'], 'Order #' . $orderId . ' ("' . $order['title'] . '") was shipped' . ($note !== '' ? ' - ' . $note : '') . '. When it arrives, press "I received it" on the Orders page.'];
+            } elseif ($order && $do === 'confirm_received' && $isBuyer && $open) {
+                $paid = tx(function () use ($order, $orderId) {
+                    $o = one("SELECT * FROM orders WHERE id = ? AND status IN ('paid', 'pooled', 'shipped')", [$orderId]);
+                    if (!$o) {
+                        return false;
+                    }
+                    if (!empty($o['hold_id'])) {
+                        wallet_pay((int)$o['hold_id'], (int)$order['seller_id'], 'escrow_release');
+                    }
+                    q("UPDATE orders SET status = 'complete', received_at = ? WHERE id = ?", [now(), $orderId]);
+                    return true;
+                });
+                if ($paid) {
+                    $ok = true; $msg = 'Thanks! The payment went to the seller. You can now rate them on their profile.';
+                    $notice = [(int)$order['seller_id'], 'Paid: ' . $order['title'], 'The buyer confirmed order #' . $orderId . ' ("' . $order['title'] . '"). ' . money($order['amount']) . ' is now in your balance.'];
+                }
+            } elseif ($order && $do === 'dispute' && $isBuyer && $open) {
+                $why = trim((string)($_POST['reason'] ?? ''));
+                if ($why === '') {
+                    $msg = 'Please say what went wrong.';
+                } else {
+                    q("UPDATE orders SET status = 'disputed', dispute_enc = ? WHERE id = ?", [encrypt_text(mb_substr($why, 0, 1000)), $orderId]);
+                    $ok = true; $msg = 'Problem reported. The payment stays held while the site admin looks at it.';
+                    $notice = [(int)$order['seller_id'], 'Problem reported: ' . $order['title'], 'The buyer reported a problem with order #' . $orderId . ': ' . $why . "\nThe payment stays held until the admin decides."];
+                }
             }
+
+            flash($msg, $ok ? 'success' : 'error');
+            if ($ok && $notice) {
+                notify($notice[0], $notice[1], $notice[2]);
+            }
+            redirect('?a=orders&tab=' . $tab . '#o' . $orderId);
         }
 
         if ($tab === 'purchases') {
             $rows = all(
-                'SELECT o.*, a.title, u.username AS seller
+                "SELECT o.*, a.title, a.user_id AS seller_id, u.username AS other
                  FROM orders o
                  JOIN auctions a ON a.id = o.auction_id
                  JOIN users u ON u.id = a.user_id
-                 WHERE o.buyer_id = ?
+                 WHERE o.buyer_id = ? AND o.status <> 'withdrawn'
                  ORDER BY o.created_at DESC
-                 LIMIT 100',
+                 LIMIT 100",
                 [$u['id']]
             );
         } else {
             $rows = all(
-                'SELECT o.*, a.title, u.username AS buyer
+                "SELECT o.*, a.title, a.user_id AS seller_id, u.username AS other
                  FROM orders o
                  JOIN auctions a ON a.id = o.auction_id
                  JOIN users u ON u.id = o.buyer_id
-                 WHERE a.user_id = ?
+                 WHERE a.user_id = ? AND o.status <> 'withdrawn'
                  ORDER BY o.created_at DESC
-                 LIMIT 100',
+                 LIMIT 100",
                 [$u['id']]
             );
         }
+        $savedAddr = decrypt_text($u['addr_enc'] ?? '');
+        $statusText = [
+            'pledged' => 'Pledged (held, pool still open)',
+            'pooled' => 'Paid, held until delivery',
+            'paid' => 'Paid, held until delivery',
+            'shipped' => 'Shipped, held until the buyer confirms',
+            'complete' => 'Complete, paid to the seller',
+            'disputed' => 'Problem reported, held for the admin',
+            'refunded' => 'Refunded',
+            'failed' => 'Failed',
+        ];
 
         render_header('Orders');
         ?>
         <div class="panel-box">
             <h1>Orders</h1>
-
             <p>
-                <a href="?a=orders">Purchases</a> |
-                <a href="?a=orders&tab=sales">Sales</a>
+                <a href="?a=orders"><?= $tab === 'purchases' ? '<strong>Purchases</strong>' : 'Purchases' ?></a> |
+                <a href="?a=orders&tab=sales"><?= $tab === 'sales' ? '<strong>Sales</strong>' : 'Sales' ?></a>
             </p>
+            <p class="small">
+                Payments are held by the site until the buyer confirms delivery. Addresses are stored encrypted:
+                only the buyer and the seller of an order can read them.
+            </p>
+            <?php if ($tab === 'purchases'): ?>
+                <form method="post" action="?a=orders">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="action" value="save_default_address">
+                    <label>My saved shipping address (added to new orders automatically)</label>
+                    <textarea name="address" rows="3" style="width:100%;max-width:520px;"><?= e($savedAddr) ?></textarea>
+                    <br><button type="submit">Save</button>
+                </form>
+            <?php endif; ?>
+        </div>
 
-            <table>
-                <tr>
-                    <th>Auction</th>
-                    <th><?= $tab === 'purchases' ? 'Seller' : 'Buyer' ?></th>
-                    <th>Type</th>
-                    <th>Qty</th>
-                    <th>Amount</th>
-                    <th>Status</th>
-                    <th>Ship date</th>
-                    <th>Date</th>
-                    <th>Action</th>
-                </tr>
+        <?php if (!$rows): ?>
+            <div class="panel-box"><p>No orders.</p></div>
+        <?php endif; ?>
 
-                <?php if ($rows): ?>
-                    <?php foreach ($rows as $o): ?>
-                        <tr>
-                            <td>
-                                <a href="?a=auction&id=<?= (int)$o['auction_id'] ?>">
-                                    <?= e($o['title']) ?>
-                                </a>
-                            </td>
-                            <td><?= e($tab === 'purchases' ? $o['seller'] : $o['buyer']) ?></td>
-                            <td><?= e($o['type']) ?></td>
-                            <td><?= (int)$o['qty'] ?></td>
-                            <td><?= number_format((float)$o['amount'], 2) ?></td>
-                            <td><?= e($o['status']) ?></td>
-                            <td><?= e($o['ship_date'] ?: '') ?></td>
-                            <td><?= e($o['created_at']) ?> UTC</td>
-                            <td>
-                                <?php if ($tab === 'sales' && $o['status'] !== 'shipped' && in_array($o['status'], ['paid', 'pooled'], true)): ?>
-                                    <form method="post" action="?a=orders&tab=sales">
-                                        <?= csrf_field() ?>
-                                        <input type="hidden" name="action" value="mark_shipped">
-                                        <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
-                                        <button type="submit">Mark shipped</button>
-                                    </form>
+        <?php foreach ($rows as $o): ?>
+            <?php
+            $buyerAddr = decrypt_text($o['buyer_addr_enc'] ?? '');
+            $sellerAddr = decrypt_text($o['seller_addr_enc'] ?? '');
+            $tracking = decrypt_text($o['tracking_enc'] ?? '');
+            $myAddr = $tab === 'purchases' ? $buyerAddr : $sellerAddr;
+            $theirAddr = $tab === 'purchases' ? $sellerAddr : $buyerAddr;
+            $live = in_array($o['status'], ['paid', 'pooled', 'shipped'], true);
+            ?>
+            <div class="panel-box" id="o<?= (int)$o['id'] ?>">
+                <h3>
+                    #<?= (int)$o['id'] ?> -
+                    <a href="?a=auction&id=<?= (int)$o['auction_id'] ?>"><?= e($o['title']) ?></a>
+                </h3>
+                <div class="meta">
+                    <?= $tab === 'purchases' ? 'Seller' : 'Buyer' ?>:
+                    <a href="?a=profile&id=<?= (int)($tab === 'purchases' ? $o['seller_id'] : $o['buyer_id']) ?>"><?= e($o['other']) ?></a>
+                    | <?= e($o['type']) ?> | qty <?= (int)$o['qty'] ?> | <strong><?= e(money($o['amount'])) ?></strong>
+                    | <?= e($statusText[$o['status']] ?? $o['status']) ?>
+                    <?= $o['ship_date'] ? '| planned ship date ' . e($o['ship_date']) : '' ?>
+                </div>
+                <?php if ($tracking !== ''): ?>
+                    <div class="meta">Shipping note / tracking: <?= e($tracking) ?></div>
+                <?php endif; ?>
+
+                <div class="two-col">
+                    <div>
+                        <strong><?= $tab === 'purchases' ? "The seller's address" : 'Ship to (buyer)' ?></strong>
+                        <p><?= $theirAddr !== '' ? nl2br(e($theirAddr)) : '<span class="small">Not added yet.</span>' ?></p>
+                    </div>
+                    <div>
+                        <?php if (!in_array($o['status'], ['refunded', 'failed'], true)): ?>
+                            <form method="post" action="?a=orders&tab=<?= e($tab) ?>">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="action" value="set_address">
+                                <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                                <label><?= $tab === 'purchases' ? 'My shipping address' : 'My return / contact address (optional)' ?></label>
+                                <textarea name="address" rows="3" style="width:100%;"><?= e($myAddr) ?></textarea>
+                                <?php if ($tab === 'purchases'): ?>
+                                    <label class="small"><input type="checkbox" name="save_default" value="1"> also save it for my next orders</label>
                                 <?php endif; ?>
-                            </td>
+                                <br><button type="submit">Save address</button>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                </div>
+
+                <?php if ($tab === 'sales' && in_array($o['status'], ['paid', 'pooled'], true)): ?>
+                    <form method="post" action="?a=orders&tab=sales">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="mark_shipped">
+                        <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                        <input name="tracking" placeholder="Tracking number / shipping note (optional)" style="width:320px;">
+                        <button type="submit">Mark shipped</button>
+                    </form>
+                <?php endif; ?>
+
+                <?php if ($tab === 'purchases' && $live): ?>
+                    <form method="post" action="?a=orders" class="inline">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="confirm_received">
+                        <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                        <button type="submit" onclick="return confirm('Did you receive the item? The payment goes to the seller.')">I received it</button>
+                    </form>
+                    <details style="display:inline-block;margin-left:10px;">
+                        <summary>Report a problem</summary>
+                        <form method="post" action="?a=orders">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="action" value="dispute">
+                            <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                            <textarea name="reason" rows="2" style="width:320px;" placeholder="What went wrong?" required></textarea>
+                            <br><button class="danger" type="submit">Report</button>
+                        </form>
+                    </details>
+                <?php endif; ?>
+            </div>
+        <?php endforeach; ?>
+        <?php
+        render_footer();
+        break;
+
+    case 'pool':
+        $u = require_login();
+        $a = get_auction((int)($_GET['id'] ?? 0));
+        if (!$a || !((int)$a['user_id'] === (int)$u['id'] || $u['role'] === 'admin')) {
+            http_response_code(403);
+            render_header('Pool manager');
+            echo '<div class="alert error">Only the seller (or the admin) can open this page.</div>';
+            render_footer();
+            break;
+        }
+        $do = (string)($_POST['action'] ?? '');
+        if ($do === 'ship_selected') {
+            $ids = array_map('intval', (array)($_POST['ids'] ?? []));
+            $note = trim((string)($_POST['tracking'] ?? ''));
+            $n = 0;
+            foreach ($ids as $oid) {
+                $o = one("SELECT * FROM orders WHERE id = ? AND auction_id = ? AND status IN ('paid', 'pooled')", [$oid, $a['id']]);
+                if (!$o) {
+                    continue;
+                }
+                q("UPDATE orders SET status = 'shipped', shipped_at = ?, tracking_enc = ? WHERE id = ?",
+                    [now(), $note === '' ? null : encrypt_text(mb_substr($note, 0, 300)), $oid]);
+                notify((int)$o['buyer_id'], 'Shipped: ' . $a['title'], 'Your order #' . $oid . ' ("' . $a['title'] . '") was shipped' . ($note !== '' ? ' - ' . $note : '') . '. When it arrives, press "I received it" on the Orders page.');
+                $n++;
+            }
+            flash($n . ' order(s) marked as shipped.', $n ? 'success' : 'error');
+            redirect('?a=pool&id=' . (int)$a['id']);
+        }
+
+        $orders = all(
+            "SELECT o.*, u.username AS buyer FROM orders o JOIN users u ON u.id = o.buyer_id
+             WHERE o.auction_id = ? AND o.status <> 'withdrawn' ORDER BY o.id",
+            [$a['id']]
+        );
+
+        if (isset($_GET['csv'])) {
+            $cell = function ($v): string {
+                $v = (string)$v;
+                if ($v !== '' && strpos('=+-@', $v[0]) !== false) {
+                    $v = "'" . $v;                          // a spreadsheet must not run it as a formula
+                }
+                return '"' . str_replace('"', '""', $v) . '"';
+            };
+            header('Content-Type: text/csv; charset=utf-8');
+            header('Content-Disposition: attachment; filename="auction-' . (int)$a['id'] . '-orders.csv"');
+            echo implode(',', array_map($cell, ['order', 'buyer', 'qty', 'amount', 'status', 'address', 'tracking', 'created_utc', 'shipped_utc', 'received_utc'])) . "\r\n";
+            foreach ($orders as $o) {
+                echo implode(',', array_map($cell, [
+                    $o['id'], $o['buyer'], $o['qty'], (int)$o['amount'], $o['status'],
+                    str_replace(["\r\n", "\n", "\r"], ', ', decrypt_text($o['buyer_addr_enc'] ?? '')),
+                    decrypt_text($o['tracking_enc'] ?? ''), $o['created_at'], $o['shipped_at'] ?? '', $o['received_at'] ?? '',
+                ])) . "\r\n";
+            }
+            exit;
+        }
+
+        $sum = ['qty' => 0, 'held' => 0, 'paid_out' => 0, 'to_ship' => 0, 'no_address' => 0];
+        foreach ($orders as $o) {
+            if (in_array($o['status'], ['pledged', 'pooled', 'paid', 'shipped', 'complete', 'disputed'], true)) {
+                $sum['qty'] += (int)$o['qty'];
+            }
+            if (in_array($o['status'], ['pledged', 'pooled', 'paid', 'shipped', 'disputed'], true)) {
+                $sum['held'] += (int)$o['amount'];
+            }
+            if ($o['status'] === 'complete') {
+                $sum['paid_out'] += (int)$o['amount'];
+            }
+            if (in_array($o['status'], ['pooled', 'paid'], true)) {
+                $sum['to_ship']++;
+                if (empty($o['buyer_addr_enc'])) {
+                    $sum['no_address']++;
+                }
+            }
+        }
+
+        render_header('Pool manager');
+        ?>
+        <div class="panel-box">
+            <h1><?= $a['auction_type'] === 'prebuy' ? 'Pool manager' : 'Orders' ?>: <?= e($a['title']) ?></h1>
+            <p class="meta">
+                Status: <?= e($a['status']) ?> |
+                units ordered: <strong><?= (int)$sum['qty'] ?></strong><?= $a['auction_type'] === 'prebuy' ? ' of ' . (int)$a['qty_total'] . ' (minimum ' . (int)$a['min_pool_qty'] . ')' : '' ?> |
+                held for you: <strong><?= e(money($sum['held'])) ?></strong> |
+                paid out: <strong><?= e(money($sum['paid_out'])) ?></strong> |
+                to ship: <strong><?= (int)$sum['to_ship'] ?></strong><?= $sum['no_address'] ? ' (' . (int)$sum['no_address'] . ' still without an address)' : '' ?>
+            </p>
+            <p><a href="?a=pool&id=<?= (int)$a['id'] ?>&csv=1">Download CSV</a> | <a href="?a=auction&id=<?= (int)$a['id'] ?>">Back to the auction</a></p>
+
+            <form method="post" action="?a=pool&id=<?= (int)$a['id'] ?>">
+                <?= csrf_field() ?>
+                <input type="hidden" name="action" value="ship_selected">
+                <table>
+                    <tr><th></th><th>#</th><th>Buyer</th><th>Qty</th><th>Amount</th><th>Status</th><th>Ship to</th><th>Tracking</th><th>Shipped</th></tr>
+                    <?php foreach ($orders as $o): ?>
+                        <tr>
+                            <td><?php if (in_array($o['status'], ['paid', 'pooled'], true)): ?><input type="checkbox" name="ids[]" value="<?= (int)$o['id'] ?>"><?php endif; ?></td>
+                            <td><?= (int)$o['id'] ?></td>
+                            <td><a href="?a=profile&id=<?= (int)$o['buyer_id'] ?>"><?= e($o['buyer']) ?></a></td>
+                            <td><?= (int)$o['qty'] ?></td>
+                            <td><?= e(money($o['amount'])) ?></td>
+                            <td><?= e($o['status']) ?></td>
+                            <td class="small"><?= nl2br(e(decrypt_text($o['buyer_addr_enc'] ?? '') ?: '-')) ?></td>
+                            <td class="small"><?= e(decrypt_text($o['tracking_enc'] ?? '')) ?></td>
+                            <td class="small"><?= e($o['shipped_at'] ?? '') ?></td>
                         </tr>
                     <?php endforeach; ?>
-                <?php else: ?>
-                    <tr>
-                        <td colspan="9">No orders.</td>
-                    </tr>
-                <?php endif; ?>
-            </table>
+                    <?php if (!$orders): ?><tr><td colspan="9">No orders yet.</td></tr><?php endif; ?>
+                </table>
+                <br>
+                <input name="tracking" placeholder="Tracking / shipping note for the selected (optional)" style="width:340px;">
+                <button type="submit">Mark selected as shipped</button>
+            </form>
         </div>
         <?php
         render_footer();
@@ -2482,21 +3002,48 @@ switch ($action) {
 
         if ($do === 'adjust_tokens') {
             $userId = (int)($_POST['user_id'] ?? 0);
-            $amount = (float)($_POST['amount'] ?? 0);
+            $raw = trim((string)($_POST['amount'] ?? ''));
+            $amount = preg_match('/^-?\d{1,12}$/', $raw) ? (int)$raw : 0;
             $reason = trim((string)($_POST['reason'] ?? 'admin_adjustment'));
 
-            $target = one('SELECT id FROM users WHERE id = ?', [$userId]);
+            $target = one('SELECT id, tokens FROM users WHERE id = ?', [$userId]);
 
             if (!$target) {
                 flash('User not found.', 'error');
-            } elseif ($amount == 0.0) {
-                flash('Amount cannot be zero.', 'error');
+            } elseif ($amount === 0) {
+                flash('Amount must be a whole number, not zero.', 'error');
+            } elseif ((int)$target['tokens'] + $amount < 0) {
+                flash('That would make the balance negative (held coins cannot be taken).', 'error');
             } else {
-                add_tokens($userId, $amount, $reason !== '' ? $reason : 'admin_adjustment');
-                flash('Token balance adjusted.');
+                add_tokens($userId, $amount, 'admin: ' . ($reason !== '' ? $reason : 'adjustment'));
+                flash('Balance adjusted.');
             }
 
             redirect('?a=admin&panel=users');
+        }
+
+        if ($do === 'resolve_refund' || $do === 'resolve_pay') {
+            $orderId = (int)($_POST['order_id'] ?? 0);
+            $o = one("SELECT o.*, a.user_id AS seller_id, a.title FROM orders o JOIN auctions a ON a.id = o.auction_id WHERE o.id = ? AND o.status = 'disputed'", [$orderId]);
+            if (!$o) {
+                flash('That order is not waiting for a decision.', 'error');
+            } else {
+                tx(function () use ($o, $do) {
+                    if (!empty($o['hold_id'])) {
+                        if ($do === 'resolve_refund') {
+                            wallet_release((int)$o['hold_id'], 'dispute_refund');
+                        } else {
+                            wallet_pay((int)$o['hold_id'], (int)$o['seller_id'], 'dispute_paid_to_seller');
+                        }
+                    }
+                    q('UPDATE orders SET status = ?, received_at = ? WHERE id = ?', [$do === 'resolve_refund' ? 'refunded' : 'complete', now(), (int)$o['id']]);
+                });
+                $txt = $do === 'resolve_refund' ? 'refunded to the buyer' : 'paid to the seller';
+                notify((int)$o['buyer_id'], 'Decision: order #' . (int)$o['id'], 'The admin decided order #' . (int)$o['id'] . ' ("' . $o['title'] . '"): ' . money($o['amount']) . ' ' . $txt . '.');
+                notify((int)$o['seller_id'], 'Decision: order #' . (int)$o['id'], 'The admin decided order #' . (int)$o['id'] . ' ("' . $o['title'] . '"): ' . money($o['amount']) . ' ' . $txt . '.');
+                flash('Order #' . (int)$o['id'] . ': ' . $txt . '.');
+            }
+            redirect('?a=admin&panel=disputes');
         }
 
         if ($do === 'end_auction') {
@@ -2518,31 +3065,26 @@ switch ($action) {
 
         if ($do === 'delete_auction') {
             $auctionId = (int)($_POST['auction_id'] ?? 0);
-            $pdo = db();
-
+            $busy = one("SELECT COUNT(*) AS c FROM orders WHERE auction_id = ? AND status IN ('paid', 'pooled', 'shipped', 'disputed')", [$auctionId]);
+            if ((int)($busy['c'] ?? 0) > 0) {
+                flash('This auction has paid orders still waiting for delivery: finish or refund them first (their money is held).', 'error');
+                redirect('?a=admin&panel=auctions');
+            }
             try {
-                $pdo->beginTransaction();
-
-                $pledges = all(
-                    "SELECT * FROM orders
-                     WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged'",
-                    [$auctionId]
-                );
-
-                foreach ($pledges as $pledge) {
-                    add_tokens((int)$pledge['buyer_id'], (float)$pledge['amount'], 'admin_delete_refund', $auctionId);
-                }
-
-                q('DELETE FROM bids WHERE auction_id = ?', [$auctionId]);
-                q('DELETE FROM orders WHERE auction_id = ?', [$auctionId]);
-                q('DELETE FROM auctions WHERE id = ?', [$auctionId]);
-
-                $pdo->commit();
-                flash('Auction deleted.');
+                tx(function () use ($auctionId) {
+                    // give back everything still held for it: bids and open pledges
+                    foreach (all("SELECT id FROM holds WHERE auction_id = ? AND status = 'held'", [$auctionId]) as $h) {
+                        wallet_release((int)$h['id'], 'admin_delete_refund');
+                    }
+                    foreach (all("SELECT * FROM orders WHERE auction_id = ? AND type = 'prebuy' AND status = 'pledged' AND hold_id IS NULL", [$auctionId]) as $p) {
+                        add_tokens((int)$p['buyer_id'], (int)$p['amount'], 'admin_delete_refund', $auctionId);   // pledges from before the update
+                    }
+                    q('DELETE FROM bids WHERE auction_id = ?', [$auctionId]);
+                    q('DELETE FROM orders WHERE auction_id = ?', [$auctionId]);
+                    q('DELETE FROM auctions WHERE id = ?', [$auctionId]);
+                });
+                flash('Auction deleted. Held bids and pledges went back to their owners.');
             } catch (Throwable $ex) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
                 flash('Delete failed.', 'error');
             }
 
@@ -2559,7 +3101,8 @@ switch ($action) {
                 <a href="?a=admin&panel=users">Users</a> |
                 <a href="?a=admin&panel=auctions">Auctions</a> |
                 <a href="?a=admin&panel=categories">Categories</a> |
-                <a href="?a=admin&panel=orders">Orders</a>
+                <a href="?a=admin&panel=orders">Orders</a> |
+                <a href="?a=admin&panel=disputes">Problems reported</a>
             </p>
         </div>
 
@@ -2574,8 +3117,9 @@ switch ($action) {
                         <th>Username</th>
                         <th>Email</th>
                         <th>Role</th>
-                        <th>Tokens</th>
-                        <th>Adjust tokens</th>
+                        <th>Balance</th>
+                        <th>Held</th>
+                        <th>Credit / debit (whole coins; for testing until the Escaro API is connected)</th>
                     </tr>
 
                     <?php foreach ($users as $user): ?>
@@ -2588,14 +3132,15 @@ switch ($action) {
                             </td>
                             <td><?= e($user['email']) ?></td>
                             <td><?= e($user['role']) ?></td>
-                            <td><?= number_format((float)$user['tokens'], 2) ?></td>
+                            <td><?= e(number_format((int)$user['tokens'])) ?></td>
+                            <td><?= e(number_format(wallet_held_total((int)$user['id']))) ?></td>
                             <td>
                                 <form method="post" action="?a=admin&panel=users">
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="action" value="adjust_tokens">
                                     <input type="hidden" name="user_id" value="<?= (int)$user['id'] ?>">
 
-                                    <input type="number" step="0.01" name="amount" value="100" style="width:110px;">
+                                    <input type="number" step="1" name="amount" value="100" style="width:110px;">
                                     <input name="reason" value="admin adjustment" style="width:160px;">
 
                                     <button type="submit">Apply</button>
@@ -2723,12 +3268,54 @@ switch ($action) {
                             <td><?= e($o['buyer']) ?></td>
                             <td><?= e($o['type']) ?></td>
                             <td><?= (int)$o['qty'] ?></td>
-                            <td><?= number_format((float)$o['amount'], 2) ?></td>
+                            <td><?= e(money($o['amount'])) ?></td>
                             <td><?= e($o['status']) ?></td>
                             <td><?= e($o['ship_date'] ?: '') ?></td>
                             <td><?= e($o['created_at']) ?> UTC</td>
                         </tr>
                     <?php endforeach; ?>
+                </table>
+            </div>
+        <?php elseif ($panel === 'disputes'): ?>
+            <?php
+            $disputes = all(
+                "SELECT o.*, a.title, ub.username AS buyer, us.username AS seller
+                 FROM orders o JOIN auctions a ON a.id = o.auction_id
+                 JOIN users ub ON ub.id = o.buyer_id JOIN users us ON us.id = a.user_id
+                 WHERE o.status = 'disputed' ORDER BY o.id"
+            );
+            ?>
+            <div class="panel-box">
+                <h2>Problems reported</h2>
+                <p class="small">The payment of each order here is held. Read the problem (and the members' messages), then decide.</p>
+                <table>
+                    <tr><th>#</th><th>Auction</th><th>Buyer</th><th>Seller</th><th>Amount</th><th>Problem</th><th>Tracking</th><th>Decide</th></tr>
+                    <?php foreach ($disputes as $o): ?>
+                        <tr>
+                            <td><?= (int)$o['id'] ?></td>
+                            <td><a href="?a=auction&id=<?= (int)$o['auction_id'] ?>"><?= e($o['title']) ?></a></td>
+                            <td><?= e($o['buyer']) ?></td>
+                            <td><?= e($o['seller']) ?></td>
+                            <td><?= e(money($o['amount'])) ?></td>
+                            <td class="small"><?= nl2br(e(decrypt_text($o['dispute_enc'] ?? ''))) ?></td>
+                            <td class="small"><?= e(decrypt_text($o['tracking_enc'] ?? '')) ?></td>
+                            <td>
+                                <form method="post" action="?a=admin&panel=disputes" class="inline">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="action" value="resolve_refund">
+                                    <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                                    <button class="secondary" onclick="return confirm('Refund the buyer?')">Refund buyer</button>
+                                </form>
+                                <form method="post" action="?a=admin&panel=disputes" class="inline">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="action" value="resolve_pay">
+                                    <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
+                                    <button onclick="return confirm('Pay the seller?')">Pay seller</button>
+                                </form>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                    <?php if (!$disputes): ?><tr><td colspan="8">Nothing waiting.</td></tr><?php endif; ?>
                 </table>
             </div>
         <?php else: ?>
@@ -2738,6 +3325,8 @@ switch ($action) {
             $activeCount = one("SELECT COUNT(*) AS c FROM auctions WHERE status = 'active' AND ends_at > ?", [now()])['c'] ?? 0;
             $orderCount = one('SELECT COUNT(*) AS c FROM orders')['c'] ?? 0;
             $tokenSupply = one('SELECT COALESCE(SUM(tokens), 0) AS s FROM users')['s'] ?? 0;
+            $heldSupply = one("SELECT COALESCE(SUM(amount), 0) AS s FROM holds WHERE status = 'held'")['s'] ?? 0;
+            $disputeCount = one("SELECT COUNT(*) AS c FROM orders WHERE status = 'disputed'")['c'] ?? 0;
             ?>
             <div class="panel-box">
                 <h2>Dashboard</h2>
@@ -2746,7 +3335,9 @@ switch ($action) {
                 <p>Total auctions: <strong><?= (int)$auctionCount ?></strong></p>
                 <p>Active auctions: <strong><?= (int)$activeCount ?></strong></p>
                 <p>Orders: <strong><?= (int)$orderCount ?></strong></p>
-                <p>Fake token supply: <strong><?= number_format((float)$tokenSupply, 2) ?></strong></p>
+                <p>In balances: <strong><?= e(money($tokenSupply)) ?></strong></p>
+                <p>Held (bids, pledges, payments waiting for delivery): <strong><?= e(money($heldSupply)) ?></strong></p>
+                <p>Problems waiting for a decision: <strong><a href="?a=admin&panel=disputes"><?= (int)$disputeCount ?></a></strong></p>
             </div>
         <?php endif; ?>
 

@@ -141,6 +141,7 @@ function now(): string { return gmdate('Y-m-d H:i:s'); }
 function app_url(string $qs = ''): string {
     $base = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
     if (substr($base, -1) === '/') $base .= 'index.php';
+    if (defined('ESCARO_LIB')) $base = rtrim(str_replace('\\', '/', dirname($base)), '/') . '/index.php';   // on auction.php: Escaro's own page
     if ($qs !== '' && substr($qs, 0, 1) === '#') return $base . $qs;
     return $base . ($qs !== '' ? '?' . $qs : '');
 }
