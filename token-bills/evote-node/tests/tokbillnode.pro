@@ -1,0 +1,10 @@
+QT += core gui widgets network sql
+CONFIG += c++14
+TARGET = tokbillnode
+SOURCES += tokbillnode.cpp ../src/core.cpp ../src/nodeledger.cpp ../src/identity.cpp ../src/node.cpp ../src/nodewindow.cpp ../src/qr/qrdecode.cpp
+HEADERS += ../src/core.h ../src/nodeledger.h ../src/identity.h ../src/node.h ../src/nodewindow.h
+OSSL = $$OPENSSL
+!isEmpty(OSSL): INCLUDEPATH += $$OSSL/include
+!isEmpty(OSSL): LIBS += -L$$OSSL/lib
+unix:!macx:!isEmpty(OSSL): LIBS += -Wl,-rpath,$$OSSL/lib
+LIBS += -lssl -lcrypto

@@ -1,0 +1,70 @@
+--- change-machine/index.php (bills step 2)
++++ change-machine/index.php (token coins go back)
+@@ -284,6 +284,25 @@
+     $out = []; foreach ($plan as $d => $n) $out = array_merge($out, array_slice($by[$d] ?? [], 0, $n));
+     return $out;
+ }
++/* token coins that reached the machine (a token voucher sent by mistake): straight back to whoever sent them - the machine only changes EVOTE */
++function return_tokens(array $key, array $items): array {
++    $back = 0; $err = ''; $syms = [];
++    foreach (array_unique(array_column($items, 'from')) as $who) {
++        $mine = array_values(array_filter($items, fn($i) => $i['from'] === $who));
++        $lines = array_map(fn($i) => make_line($key, 'SIGNED_TRANSFER', [$i['coin'], $who, (string)(int)$i['amount'], (string)(time() + 3600)]), $mine);
++        try {
++            $r = evote('redeem', ['lines' => $lines]);
++            foreach ($r['items'] ?? [] as $it) { if (($it['status'] ?? '') === 'token_received') $back++; else $err .= ($it['status'] ?? '?') . ' ' . ($it['err'] ?? '') . '; '; }
++        } catch (Throwable $e) { $err .= $e->getMessage() . '; '; }
++        foreach ($mine as $i) { $k = (string)($i['symbol'] ?? '') ?: 'token'; $syms[$k] = ($syms[$k] ?? 0) + (int)$i['amount']; }
++    }
++    $what = implode(' + ', array_map(fn($k, $v) => "$v $k", array_keys($syms), $syms));
++    db()->prepare('INSERT INTO exchanges(addr,in_weight,in_coins,request,status,detail,ts) VALUES(?,?,?,?,?,?,?)')
++        ->execute([(string)$items[0]['from'], 0, count($items), '{"token":true}', $err === '' ? 'token-returned' : 'token-return-failed', $what . ($err !== '' ? ' - ' . trim($err) : ''), time()]);
++    return ['coins' => $back, 'what' => $what, 'err' => trim($err),
++            'note' => $err === '' ? "This machine only changes EVOTE: your $what " . (count($items) > 1 ? 'were' : 'was') . ' sent straight back to you.'
++                                  : "This machine only changes EVOTE. Sending your $what back did not fully work (" . trim($err) . ') - the admin can see it.'];
++}
+ function send_coins(array $key, array $coins, string $to): array {
+     if (!$coins) return ['weight' => 0, 'err' => ''];
+     $lines = array_map(fn($c) => make_line($key, 'SIGNED_TRANSFER', [$c['hash'], $to, (string)$c['amount'], (string)(time() + 3600)]), $coins);
+@@ -364,7 +383,10 @@
+                 $key = site_key(); if (!$key) fail('the machine wallet is not loaded');
+                 $r = evote('redeem', $body);
+                 $landed = array_values(array_filter($r['items'], fn($i) => ($i['status'] ?? '') === 'deposited' && ($i['to'] ?? '') === site_addr()));
+-                $notes = array_values(array_filter(array_map(fn($i) => ($i['status'] ?? '') === 'deposited' ? null : (($i['status'] ?? '?') . (isset($i['err']) ? ': ' . $i['err'] : '')), $r['items'])));
++                $toks = array_values(array_filter($r['items'], fn($i) => ($i['status'] ?? '') === 'token_received' && ($i['to'] ?? '') === site_addr()));
++                $tb = $toks ? return_tokens($key, $toks) : null; $GLOBALS['__tok_note'] = $tb['note'] ?? '';
++                $notes = array_values(array_filter(array_map(fn($i) => in_array($i['status'] ?? '', ['deposited', 'token_received'], true) ? null : (($i['status'] ?? '?') . (isset($i['err']) ? ': ' . $i['err'] : '')), $r['items'])));
++                if (!$landed && $tb) return ['done' => false, 'err' => $tb['note']];
+                 if (!$landed) return ['done' => false, 'err' => 'nothing arrived at the machine' . ($notes ? ' (' . implode('; ', $notes) . ')' : '') . ' - is the voucher made out to the machine address?'];
+                 $payers = array_values(array_unique(array_column($landed, 'from')));
+                 $inW = array_sum(array_column($landed, 'amount')); $inHashes = array_column($landed, 'coin');
+@@ -416,7 +438,7 @@
+                 $db->prepare('UPDATE exchanges SET out_weight=?, out_coins=?, status=? WHERE id=?')->execute([$s['weight'], count($pay), 'paid', $xid]);
+                 return ['done' => true, 'id' => $xid, 'in' => $inW, 'paid' => $s['weight'], 'plan' => $plan['plan'], 'to' => $payers[0]];
+             });
+-            out(['ok' => true] + $res);
++            out(['ok' => true] + $res + (($GLOBALS['__tok_note'] ?? '') !== '' ? ['token_note' => $GLOBALS['__tok_note']] : []));
+         }
+ 
+         /* ---- admin ---- */
+@@ -471,8 +493,11 @@
+             if ($op === 'import') {                // stock the float: coin bundle / voucher / raw lines made out to the machine
+                 $r = evote('redeem', voucher_body($in['data'] ?? '') + ['to' => site_addr()]);
+                 if ((int)($r['to']['weight'] ?? 0) > 0) meta_set('last_restock', (string)time());
++                $toks = array_values(array_filter($r['items'] ?? [], fn($i) => ($i['status'] ?? '') === 'token_received' && ($i['to'] ?? '') === site_addr()));
++                if ($toks && ($k = site_key())) $GLOBALS['__tok_note'] = return_tokens($k, $toks)['note'];
+                 $coins = float_coins();
+-                out(['ok' => true, 'deposited_now' => (int)($r['to']['weight'] ?? 0), 'float_weight' => array_sum(array_column($coins, 'amount'))]);
++                out(['ok' => true, 'deposited_now' => (int)($r['to']['weight'] ?? 0), 'float_weight' => array_sum(array_column($coins, 'amount'))]
++                    + (($GLOBALS['__tok_note'] ?? '') !== '' ? ['token_note' => $GLOBALS['__tok_note']] : []));
+             }
+             if ($op === 'withdraw') {
+                 $to = trim((string)($in['to'] ?? '')); $w = (int)($in['weight'] ?? 0);
+@@ -690,6 +715,7 @@
+     if (r.done && asBills) { $('result').innerHTML = `<span class="w">✓ Exchange #${r.id}: received ${r.in}, paid as ${r.bills} cold wallet bill(s): ${planText(r.plan)}</span><br><b>Save the PDF now - it is the only copy of the bills' keys.</b> Print it double-sided and cover the codes.`; toast('Change paid as printable bills - PDF downloaded.', 'ok'); $('vText').value = ''; }
+     else if (r.done) { $('result').innerHTML = `<span class="w">✓ Exchange #${r.id}: received ${r.in}, paid ${r.paid} as ${planText(r.plan)}</span><br>to <span class="mono">${esc(short(r.to, 16))}</span>`; toast('Change paid to your address.', 'ok'); $('vText').value = ''; $('vFile').value = ''; showVoucher(); }
+     else { $('result').innerHTML = `<span class="l">✗ ${esc(r.err)}</span>`; toast(r.err, 'bad'); }
++    if (r.token_note && r.done) $('result').innerHTML += `<br><span class="l">${esc(r.token_note)}</span>`;
+     refresh();
+   } catch (e) { toast(e.message, 'bad'); }
+   $('goBtn').disabled = false;

@@ -1,0 +1,107 @@
+TOKEN BILLS - cold wallet bills and voucher bills of a user token
+==================================================================
+
+Token owners (and anyone holding a token) can now print bills of that token, the same two kinds as EVOTE:
+cold wallet bills (real coins at the bill's own address) and voucher bills (signed transfer, printed as a QR).
+Built on the separate ledgers: every token coin lives on its own token's ledger.
+
+The bills site NEVER holds tokens. Token coins only pass through it:
+  - printing cold bills: from your voucher straight on to each bill's own address (anything left over goes back to you)
+  - redeeming a token voucher bill: straight on to the redeemer's own EVOTE address
+  - sweeping a token cold bill: from the bill straight to the sweeper's own EVOTE address
+Every move is logged, and a move that fails can be sent again by the admin.
+
+
+WHAT TO UPLOAD
+--------------
+  website/index.php         replaces the part 2 website file (only the browser wallet changed: the token voucher button)
+  bills-site/index.php      replaces the bills site file (keep your EVOTE_URL line at the top)
+  change-machine/index.php  replaces the change machine file (keep your EVOTE_URL line at the top)
+  evote-node/src/nodewindow.cpp   replaces that one file in the part 2 node source, then rebuild the node as before
+Nothing else changes. The databases add their new columns by themselves.
+Each folder has a .diff showing exactly what changed.
+
+
+1) MAKING A TOKEN VOUCHER (website wallet)
+------------------------------------------
+Tokens > Send on your token. Below the Send button there is now "Sign offline voucher":
+  - "To address": the bills site's address (shown on the bills site)
+  - "Amount": the total you want on the bills (for cold bills: bill value x number of bills)
+  - "valid for (hours)": default 168 (7 days), up to 720
+It signs your token coins over to that address WITHOUT sending them. The voucher file downloads, and its
+text is copied so you can paste it on the bills site. Nothing moves until the bills site uses it.
+
+
+2) TOKEN COLD WALLET BILLS (bills site > Print bills)
+-----------------------------------------------------
+Kind: "Cold wallet bill" > Coin: "A token - from a voucher of your token coins".
+Paste the voucher, pick the bill value (any whole number of tokens) and how many, then Print.
+  - Each bill gets its own fresh key and the right coins on its own address on the token's ledger.
+  - The coins of the voucher must add up exactly per bill (coins can't be split). If they can't, it says so
+    BEFORE anything moves, and your voucher stays unused.
+  - Anything left over goes straight back to you. The printing fee (if you set one) is EVOTE from the balance.
+  - If the ledger refuses the voucher (spent coin, bad signature...), nothing is printed, the fee comes back,
+    and any coins that came are sent back.
+  - Code options as before: hidden code, open code, or maturing on a date.
+  - Vouchers from an E2 (post-quantum) address work here too: the voucher is not printed, so its size doesn't matter.
+The bills say the token on both sides ("250 ALC", "COLD WALLET - 250 ALC").
+Check page (front QR): "Genuine: 250 ALC are at this bill's own address". Lite Wallet: open the bill (QR codes >
+read the back > type the code) and its tokens show on the Tokens tab, like any wallet.
+
+
+3) TOKEN VOUCHER BILLS (bills site > Voucher bills)
+---------------------------------------------------
+Same as EVOTE voucher bills: paste a voucher made out to the bills site and print (one, or a sheet).
+  - One kind of coin per bill: EVOTE or a single token. A mix is refused.
+  - The bill, the check pages and the sheet list show the token ("50 ALC").
+  - Redeeming: the page asks for "your EVOTE address" and the tokens go straight there.
+    (EVOTE voucher bills still go into the balance on the bills site, as before.)
+  - Voucher bills need coins at a CLASSIC address (a QR can't hold post-quantum lines, same as before).
+
+
+4) SWEEPING A TOKEN COLD BILL (bills site, or the bill's check page)
+--------------------------------------------------------------------
+Scan the back, type the code, and fill in "your EVOTE address": the token coins go straight to that address.
+Any EVOTE coins on the same bill still go into your balance on the bills site. The address is remembered in
+the browser for next time.
+
+
+5) CHANGE MACHINE
+-----------------
+It works with the separate ledgers as it is (its full test passes on the new website). New: if someone sends
+token coins to the machine by mistake, they go straight back to the sender with a note ("This machine only
+changes EVOTE: your 40 ALC were sent straight back to you"). If a voucher has EVOTE and a token, the EVOTE is
+changed as usual and the token part goes back. The admin sees each return in the exchange list. Same if the
+admin stocks the float with a token voucher by mistake.
+
+
+6) EVOTE NODE (Wallet > Paper bills)
+------------------------------------
+Works offline, from the node's own copy of the ledgers:
+  - a token cold bill shows "50 ALC in 1 coin" (it showed EMPTY before), and Sweep moves its token coins to
+    your open wallet. Nodes pass it on; the website takes it when it is back.
+  - a token voucher shows its token ("1 coin(s) = 30 ALC"); a voucher mixing EVOTE and a token is pointed out.
+
+
+ADMIN
+-----
+Bills site admin API op "tforwards" lists the token coins that passed through (coin, amount, to, why, status);
+{"op":"tforwards","retry":true} sends the failed ones again.
+
+
+TESTS (all on real local servers: the part 2 website with separate ledgers + the bills site)
+-----
+  Token bills on the bills site                      42/42
+     (token vouchers: check / print / redeem to an address / redeemed twice / mixed refused; token cold bills:
+      exact coins, leftover back, fee, PDF says the token, check page, sweep to an address, empty after;
+      E2 voucher funds cold bills; forged E2 signature: nothing printed, fee back, coin stays)
+     3 deliberately broken copies: every one caught    (8, 5, 4 failures)
+  Website "Sign offline voucher" in a real browser -> bills site prints from it      11/11
+  Change machine: token coins go back                7/7  (the old file fails 4)
+  Node, token paper bills, website down              10/10 (the old node fails 5: showed EMPTY / "30 EVOTE")
+  Everything from before still passes:
+     bills site 45, 31, 41, 71, 61 + browser 12, 21
+     change machine 24, 16, 20 (on the separate-ledger website)
+     node paper bills 18
+     website token rules 59, browser 19, admin 10, delist 4
+  The node app builds from the part 2 source with only nodewindow.cpp replaced.

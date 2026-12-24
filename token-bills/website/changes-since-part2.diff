@@ -1,0 +1,53 @@
+--- website/index.php (part 2)
++++ website/index.php (token vouchers)
+@@ -3898,7 +3898,10 @@
+   openModal(`<h3>Send ${esc(symOf(id))}</h3>`, `<div class="field"><label class="f">To address</label><input id="tkSendTo" placeholder="key id or E2… address"></div>
+     <div class="field"><label class="f">Amount (you hold ${e.amount} in ${e.coins.length} coin(s): ${esc(e.coins.map(c => c.amount).sort((a, b) => b - a).slice(0, 12).join(', '))}${e.coins.length > 12 ? '…' : ''})</label><input id="tkSendAmt" type="number" min="1" value="${e.coins[0] ? e.coins[0].amount : 1}"></div>
+     <div class="tiny faint" style="margin-bottom:10px">Coins move whole, so the amount must be a sum of your coins.</div>
+-    <button class="btn primary" style="width:100%" data-act="tk-send-go" data-id="${esc(id)}">Send</button>`);
++    <button class="btn primary" style="width:100%" data-act="tk-send-go" data-id="${esc(id)}">Send</button>
++    <div class="field" style="margin-top:14px"><label class="f">…or sign an offline voucher (not sent now), e.g. for token bills on a bills site: valid for (hours)</label><input id="tkVoHours" type="number" value="168" min="1" max="720"></div>
++    <button class="btn ghost" style="width:100%" data-act="tk-voucher-go" data-id="${esc(id)}">Sign offline voucher</button>
++    <div class="tiny faint" style="margin-top:6px">For a bills site, put the bills site's address in "To address". The voucher file downloads, and its text is copied for pasting.</div>`);
+ }
+ async function sendToken(id) {
+   const to = $('tkSendTo').value.trim(), amt = parseInt($('tkSendAmt').value, 10), e = myTokenBalances().find(x => x.id === id);
+@@ -3914,6 +3917,30 @@
+   await addLines(lines.filter(l => acc.has(hex(sha256(enc(l))))), { skipVerify: true }); render(); Sound.play('transfer');
+   if (acc.size) { toast('Sent', 'ok', `${amt} ${symOf(id)} → ${nameOf(to)}`); Mesh.broadcast(lines.filter(l => acc.has(hex(sha256(enc(l)))))); }
+ }
++async function tokenVoucher(id) {                 // token coins signed over to an address, not broadcast (a token voucher bill, a token cold bill job)
++  if (!S.key) return toast('Wallet locked', 'warn', 'Unlock first.');
++  const to = $('tkSendTo').value.trim(), amt = parseInt($('tkSendAmt').value, 10), e = myTokenBalances().find(x => x.id === id);
++  if (!e || !isAddr(to)) return toast('Bad address', 'bad', 'Recipient must be a key id or an E2 address.');
++  const a = S.st.assets.get(id); if (a && a.frozen) return toast('Frozen', 'bad', symOf(id) + ' is frozen by the admin.');
++  if (delistNote(id)) return toast('Delisted', 'bad', symOf(id) + ' was delisted by the admin: its coins can no longer move.');
++  const pk = pickExact(e.coins.filter(c => c.owner !== to), amt);
++  if (!pk.exact) return toast('Can\'t make that amount', 'bad', `No set of your coins adds up to ${amt}. Closest: ${[pk.below, pk.above].filter(Boolean).join(' or ')}.`);
++  const hrs = clamp(parseInt($('tkVoHours').value, 10) || 168, 1, 720);
++  const hist = await provenance(pk.exact.map(c => c.hash)), prov = new Set(), spends = [];
++  for (const c of pk.exact) {
++    (hist.get(c.hash) || []).forEach(l => prov.add(l));
++    spends.push(signAs(c.owner, 'SIGNED_TRANSFER', [c.hash, to, String(c.amount), String(nowSec() + hrs * 3600)]));
++  }
++  const v = { format: 'evote-voucher', version: 1, kind: 'transfer', created: new Date().toISOString(), signer: mainAddr(), recipient: to,
++              token: symOf(id), token_id: id, amount: amt, lines: [...prov, ...spends], spends: spends.length,
++              note: 'Not yet broadcast. Until it is redeemed, deliver it once only.' };
++  const text = JSON.stringify(v);
++  download('evote-' + symOf(id) + '-voucher.json', JSON.stringify(v, null, 2));
++  let copied = false; try { await navigator.clipboard.writeText(text); copied = true; } catch (_) {}
++  closeAll(); Sound.play('transfer');
++  toast('Voucher signed', 'ok', `${amt} ${symOf(id)} to ${nameOf(to)} in ${spends.length} coin(s), valid ${hrs} h. Not sent: the file downloaded${copied ? ' and its text is copied' : ''}.`);
++  return v;
++}
+ async function tokenDetail(id) {
+   if (SEP() && !S.carry.has(id)) return tokenDetailServer(id);   // not carried here: the server's view of that token's ledger
+   const a = S.st.assets.get(id); if (!a) return;
+@@ -4979,6 +5006,7 @@
+     case 'tk-mint': await mintToken(); break;
+     case 'tk-send': tokenSendModal(t.dataset.id); break;
+     case 'tk-send-go': await sendToken(t.dataset.id); break;
++    case 'tk-voucher-go': await tokenVoucher(t.dataset.id); break;
+     case 'tk-view': tokenDetail(t.dataset.id); break;
+     case 'tk-carry': { const c = new Set(S.prefs.carry || []); if (t.checked) c.add(t.dataset.id); else { c.delete(t.dataset.id); }
+       S.prefs.carry = [...c]; savePrefs(); await syncNow(true); render(); break; }

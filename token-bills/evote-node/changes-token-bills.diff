@@ -1,0 +1,68 @@
+--- evote-node/src/nodewindow.cpp (part 2)
++++ evote-node/src/nodewindow.cpp (token bills)
+@@ -170,10 +170,14 @@
+     if (j.value("format") == "evote-wallet") {                       // the back of a cold wallet bill: a wallet file locked with its code
+         const QString addr = j.value("pub").toString(); qint64 wsum = 0; int n = 0;
+         for (const evote::Token &k : node->ledger().coinsOf(addr)) { wsum += k.amount; n++; }
++        QMap<QString, qint64> tsum;                                    // user-token coins on the bill, per symbol
++        for (const evote::Token &k : node->ledger().tokenCoinsOf(addr)) { tsum[node->ledger().assets().value(k.asset).symbol] += k.amount; n++; }
++        QStringList what; if (wsum > 0) what << QString("%1 EVOTE").arg(wsum);
++        for (auto it = tsum.constBegin(); it != tsum.constEnd(); ++it) what << QString("%1 %2").arg(it.value()).arg(it.key());
+         billKind = "cold"; if (j.value("code").isString()) billCode->setText(j.value("code").toString());
+-        billInfo->setText(wsum > 0 ? QString("Cold wallet bill: %1 EVOTE in %2 coin(s) at its own address on this node's ledger copy. Type its code and press Sweep: the coins move to your open wallet.").arg(wsum).arg(n)
+-                                   : QString("Cold wallet bill: EMPTY on this node's ledger copy (its coins were moved) - it has no value."));
+-        billGo->setEnabled(wsum > 0); return true;
++        billInfo->setText(!what.isEmpty() ? QString("Cold wallet bill: %1 in %2 coin(s) at its own address on this node's ledger copy. Type its code and press Sweep: the coins move to your open wallet.").arg(what.join(" + ")).arg(n)
++                                          : QString("Cold wallet bill: EMPTY on this node's ledger copy (its coins were moved) - it has no value."));
++        billGo->setEnabled(!what.isEmpty()); return true;
+     }
+     if (t.contains("?wb=") || t.contains("?vb=")) {
+         billKind = "front"; billInfo->setText("That is the FRONT of a " + QString(t.contains("?wb=") ? "cold wallet" : "voucher") + " bill (a link to the bills site). To check it here, read the big QR on the BACK."); return true;
+@@ -191,7 +195,7 @@
+     }
+     QStringList all, spends; QString err;
+     if (evote::readTransactions(t, all, spends, err) && !spends.isEmpty()) {   // a voucher (bill): signed transfers, checked against this ledger copy
+-        qint64 total = 0; QString to; QStringList problems; int good = 0;
++        qint64 total = 0; QString to; QStringList problems; int good = 0; QSet<QString> kinds;
+         for (const QString &l : spends) {
+             evote::Line v;
+             if (!evote::parseLine(l, v) || !v.sigOk || v.type != "SIGNED_TRANSFER" || v.p.size() < 9) { problems << "a line is not a valid signed transfer"; continue; }
+@@ -202,12 +206,14 @@
+             else if (k.spent || k.owner != v.pub) problems << "the signer no longer owns a coin (spent elsewhere)";
+             else if (k.amount != amt) problems << "an amount does not match the coin";
+             else if (node->ledger().now() > exp) problems << "expired";
+-            else { good++; total += amt; }
++            else { good++; total += amt; kinds << (k.asset.isEmpty() ? QString("EVOTE") : node->ledger().assets().value(k.asset).symbol); }
+         }
+         billKind = "voucher";
+         if (!problems.isEmpty()) { problems.removeDuplicates(); billInfo->setText("Voucher: NOT worth its amount - " + problems.join("; ") + "."); return true; }
+         const bool mine = wallet.valid() && to == wallet.id;
+-        billInfo->setText(QString("Voucher: %1 coin(s) = %2 EVOTE to %3 - genuine and unspent on this node's ledger copy. ").arg(good).arg(total).arg(shortAddr(to))
++        if (kinds.size() > 1) { billInfo->setText("Voucher: it mixes EVOTE and token coins (" + QStringList(kinds.values()).join(", ") + ") - a voucher bill holds one kind of coin."); return true; }
++        const QString unit = kinds.isEmpty() ? QString("EVOTE") : *kinds.begin();
++        billInfo->setText(QString("Voucher: %1 coin(s) = %2 %4 to %3 - genuine and unspent on this node's ledger copy. ").arg(good).arg(total).arg(shortAddr(to)).arg(unit)
+                           + (mine ? "It is made out to your open wallet: press Submit to receive it."
+                                   : "It is made out to that address (a bills site?): redeem it there. Submitting it here would move the coins to that address without crediting anyone."));
+         if (mine) { billGo->setText("Submit (receive it)"); billGo->setEnabled(true); }
+@@ -221,12 +227,19 @@
+     QString code = codeIn.trimmed().toUpper(); code.remove(' '); code.remove('-');
+     evote::WalletInfo wi;
+     try { wi = evote::walletDecrypt(j, code); } catch (const std::exception &) { billInfo->setText("Wrong code for this bill (the 10 letters / digits from the back)."); return 0; }
+-    int ok = 0; qint64 moved = 0; QStringList errs;
++    int ok = 0; qint64 moved = 0; QStringList errs; QMap<QString, qint64> tmoved;
+     for (const evote::Token &k : node->ledger().coinsOf(wi.key.id)) {
+         const evote::NodeLedger::Result r = node->submit(evote::makeTransfer(wi.key, k.hash, wallet.id, k.amount, 24));
+         if (r.ok) { ok++; moved += k.amount; } else errs << r.err;
+     }
+-    billInfo->setText(ok ? QString("Swept %1 EVOTE (%2 coin(s)) into your wallet %3. Nodes pass it on; the website takes it when it is back.").arg(moved).arg(ok).arg(shortAddr(wallet.id))
++    for (const evote::Token &k : node->ledger().tokenCoinsOf(wi.key.id)) {          // a token bill: its token coins, the same way
++        const QString sym = node->ledger().assets().value(k.asset).symbol;
++        const evote::NodeLedger::Result r = node->submit(evote::makeTransfer(wi.key, k.hash, wallet.id, k.amount, 24));
++        if (r.ok) { ok++; tmoved[sym] += k.amount; } else errs << r.err;
++    }
++    QStringList what; if (moved > 0) what << QString("%1 EVOTE").arg(moved);
++    for (auto it = tmoved.constBegin(); it != tmoved.constEnd(); ++it) what << QString("%1 %2").arg(it.value()).arg(it.key());
++    billInfo->setText(ok ? QString("Swept %1 (%2 coin(s)) into your wallet %3. Nodes pass it on; the website takes it when it is back.").arg(what.join(" + ")).arg(ok).arg(shortAddr(wallet.id))
+                          : "Nothing swept" + (errs.isEmpty() ? QString(": the bill is empty.") : ": " + errs.join(", ")));
+     billGo->setEnabled(false); refresh(); return ok;
+ }
